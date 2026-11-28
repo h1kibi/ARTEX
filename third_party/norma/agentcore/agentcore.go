@@ -60,6 +60,15 @@ type Options struct {
 	// Hooks is optional lifecycle instrumentation (Phase 3).
 	Hooks harness.HookRunner
 
+	// SharedTasks is an external task-scoped process manager used by
+	// background_scope="task" commands. Its lifecycle is owned by the host:
+	// Session.Close never cleans it up.
+	SharedTasks *tool.Manager
+
+	// DrainPending, when non-nil, is polled at each turn boundary for host-queued
+	// steering or reminder messages.
+	DrainPending func() []string
+
 	// Compaction, when non-nil, enables automatic context-window management,
 	// summarizing with the same Provider. Ignored when Compactor is set.
 	Compaction *compaction.Config
@@ -157,9 +166,9 @@ type Options struct {
 	// The channel is checked at model-turn boundaries; nil = off.
 	SettlementRequest <-chan string
 	MaxTokens         int
-	Temperature    *float64
-	MaxConcurrency int
-	WorkingDir     string
+	Temperature       *float64
+	MaxConcurrency    int
+	WorkingDir        string
 
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content preserved) and the tool return a head + pointer instead of
@@ -466,20 +475,25 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	}
 	// Surface any background-task completions that landed since the previous turn
 	// returned, before the new user message.
+	var notes []tool.Notification
 	if s.tasks != nil {
-		if notes := s.tasks.DrainNotifications(); len(notes) > 0 {
-			var b strings.Builder
-			for i, n := range notes {
-				if i > 0 {
-					b.WriteString("\n")
-				}
-				b.WriteString(n.String())
+		notes = append(notes, s.tasks.DrainNotifications()...)
+	}
+	if s.opts.SharedTasks != nil && s.opts.SharedTasks != s.tasks {
+		notes = append(notes, s.opts.SharedTasks.DrainNotifications()...)
+	}
+	if len(notes) > 0 {
+		var b strings.Builder
+		for i, n := range notes {
+			if i > 0 {
+				b.WriteString("\n")
 			}
-			nm := llm.UserText(b.String())
-			s.messages = append(s.messages, nm)
-			if s.writer != nil {
-				s.writer.RecordMessage(nm, llm.Usage{})
-			}
+			b.WriteString(n.String())
+		}
+		nm := llm.UserText(b.String())
+		s.messages = append(s.messages, nm)
+		if s.writer != nil {
+			s.writer.RecordMessage(nm, llm.Usage{})
 		}
 	}
 	userMsg := llm.UserText(input)
@@ -512,6 +526,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		ToolOutputDir:      s.opts.ToolOutputDir,
 		MaxToolOutputChars: s.opts.MaxToolOutputChars,
 		Tasks:              s.tasks,
+		SharedTasks:        s.opts.SharedTasks,
+		DrainPending:       s.opts.DrainPending,
 		BashEnv:            s.opts.BashEnv,
 		PermissionMode:     s.opts.PermissionMode,
 		Allowed:            s.opts.AllowedTools,

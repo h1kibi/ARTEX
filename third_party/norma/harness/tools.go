@@ -90,6 +90,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		OutputDir:      l.in.ToolOutputDir,
 		MaxOutputChars: l.in.MaxToolOutputChars,
 		Tasks:          l.in.Tasks,
+		SharedTasks:    l.in.SharedTasks,
 		Env:            l.in.BashEnv,
 	}
 	// toolCtx carries the run's MaxDuration deadline, so a tool that overruns the

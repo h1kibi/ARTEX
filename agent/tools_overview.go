@@ -214,6 +214,33 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	out["recent_facts"] = recentFacts
 
+	// milestones：高价值阶段突破的常驻摘要。它不受 recent_facts 的 10 条窗口与
+	// 冷区折叠影响，确保已经突破的目标始终可见，规划者不会重复派单。
+	const milestonesCap = 12
+	milestones := make([]map[string]any, 0, milestonesCap)
+	for _, n := range infoFacts {
+		if len(milestones) >= milestonesCap {
+			break
+		}
+		p := db.ParseFactPayload(n.Payload)
+		if !db.IsHighValueProgressEvent(p.ProgressEvent) {
+			continue
+		}
+		m := map[string]any{
+			"id":             n.ID,
+			"progress_event": p.ProgressEvent,
+			"summary":        truncRunesValue(p.Summary, 140),
+		}
+		if p.RouteID > 0 {
+			m["route_id"] = p.RouteID
+		}
+		if from := factFrom[n.ID]; from > 0 {
+			m["from_intent"] = from
+		}
+		milestones = append(milestones, m)
+	}
+	out["milestones"] = milestones
+
 	// Route Graph 摘要：当前路线的阶段、目标、预算、最近 checkpoint。这里只放
 	// 引用和摘要，完整证据用 node_detail / expand_digest 取。
 	type routeAgg struct {
@@ -461,6 +488,15 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 		out["recent_facts"] = capped
 	} else {
 		out["recent_facts"] = []map[string]any{}
+	}
+	// milestones: 常驻高价值突破摘要，最多 12 条；缺失时给空切片，保持键稳定。
+	if milestones, ok := base["milestones"].([]map[string]any); ok {
+		if len(milestones) > 12 {
+			milestones = milestones[:12]
+		}
+		out["milestones"] = milestones
+	} else {
+		out["milestones"] = []map[string]any{}
 	}
 	if candidates, ok := base["finding_candidates"].([]map[string]any); ok {
 		if len(candidates) > 6 {
@@ -820,6 +856,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "recent_facts", 1, maxBytes)
 	shrinkOverviewList(out, "recent_done_intents", 1, maxBytes)
 	shrinkOverviewList(out, "finding_candidates", 0, maxBytes)
+	shrinkOverviewList(out, "milestones", 1, maxBytes)
 	for _, key := range []string{
 		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "coverage",
 	} {
@@ -837,6 +874,9 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 			out["routes"] = routes
 		}
 	}
+	// 最后才动 milestones：全部可选块与 routes 都已压缩后仍超限，才把常驻摘要
+	// 也清空，保证序列化体积严格不超预算。
+	shrinkOverviewList(out, "milestones", 0, maxBytes)
 }
 
 func overviewJSONSize(v any) int {

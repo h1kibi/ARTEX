@@ -181,11 +181,14 @@ func thinEvidence(evidence, poc string) bool {
 	return len([]rune(strings.Join(strings.Fields(evidence), ""))) < 60
 }
 
-// ExtractEvidenceAnchors pulls the lines of a finding's evidence that can serve as
-// a real-output fingerprint: command input, generic HTTP headers, short tokens and
-// pure natural-language summaries are dropped because they either never appear in
-// tool output or match anything. Long lines are trimmed to their leading 160 runes
-// so the anchor still fits inside a truncated activity summary.
+// ExtractEvidenceAnchors pulls the stretches of a finding's evidence that can
+// serve as a real-output fingerprint: command input, generic HTTP headers, short
+// tokens and pure natural-language summaries are dropped because they either never
+// appear in tool output or match anything. A whole line is the primary anchor; an
+// inline backtick span or a balanced JSON fragment inside a Chinese sentence is
+// also admitted, so "执行 id 返回 `uid=0(root)`" can match the bare command echo.
+// Long candidates are trimmed to their leading 160 runes so the anchor still fits
+// inside a truncated activity summary.
 func ExtractEvidenceAnchors(evidence string) []string {
 	evidence = strings.ReplaceAll(evidence, "\r\n", "\n")
 	evidence = strings.ReplaceAll(evidence, "\r", "\n")
@@ -196,28 +199,145 @@ func ExtractEvidenceAnchors(evidence string) []string {
 		if line == "" {
 			continue
 		}
-		if n := utf8.RuneCountInString(line); n < 16 {
-			if n < 12 || !hasStructuredShortToken(line) {
-				continue
-			}
+		// The whole line keeps the structured-short relaxation for compatibility;
+		// inline fragments below are held to the strict length bar.
+		appendEvidenceAnchor(&out, seen, line, true)
+		for _, span := range extractInlineBacktickSpans(line) {
+			appendEvidenceAnchor(&out, seen, span, false)
 		}
-		lowered := strings.ToLower(line)
-		if hasCommandPrefix(lowered) || hasGenericHTTPHeader(lowered) {
-			continue
+		for _, span := range extractBalancedJSONSpans(line) {
+			appendEvidenceAnchor(&out, seen, span, false)
 		}
-		if !hasASCIIData(line) {
-			continue
-		}
-		if utf8.RuneCountInString(line) > 200 {
-			line = strings.TrimSpace(string([]rune(line)[:160]))
-		}
-		if line == "" || seen[line] {
-			continue
-		}
-		seen[line] = true
-		out = append(out, line)
 	}
 	return out
+}
+
+// appendEvidenceAnchor applies the shared admission rules to one candidate: length
+// floor, command/header/natural-language filtering, truncation and de-duplication.
+func appendEvidenceAnchor(out *[]string, seen map[string]bool, candidate string, allowStructuredShort bool) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return
+	}
+	n := utf8.RuneCountInString(candidate)
+	if n < 16 {
+		if !allowStructuredShort || n < 12 || !hasStructuredShortToken(candidate) {
+			return
+		}
+	}
+	lowered := strings.ToLower(candidate)
+	if hasCommandPrefix(lowered) || hasGenericHTTPHeader(lowered) || !hasASCIIData(candidate) {
+		return
+	}
+	if n > 200 {
+		candidate = strings.TrimSpace(string([]rune(candidate)[:160]))
+	}
+	if candidate == "" || seen[candidate] {
+		return
+	}
+	seen[candidate] = true
+	*out = append(*out, candidate)
+}
+
+// extractInlineBacktickSpans returns the text inside single-backtick inline spans
+// on one line. A run of two or more backticks is a fence marker, not an inline
+// delimiter, and is skipped whole.
+func extractInlineBacktickSpans(line string) []string {
+	var spans []string
+	i := 0
+	for i < len(line) {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		openStart := i
+		for i < len(line) && line[i] == '`' {
+			i++
+		}
+		if i-openStart >= 2 {
+			continue
+		}
+		contentStart := i
+		closeStart := contentStart
+		for closeStart < len(line) && line[closeStart] != '`' {
+			closeStart++
+		}
+		if closeStart >= len(line) {
+			break
+		}
+		closeEnd := closeStart
+		for closeEnd < len(line) && line[closeEnd] == '`' {
+			closeEnd++
+		}
+		if closeEnd-closeStart >= 2 {
+			i = closeEnd
+			continue
+		}
+		spans = append(spans, line[contentStart:closeStart])
+		i = closeStart + 1
+	}
+	return spans
+}
+
+// extractBalancedJSONSpans returns the top-level balanced {...} and [...] fragments
+// on one line. String literals and escapes are honored, so a quote or bracket
+// inside a value does not break nesting. A fragment must carry a structural
+// delimiter so a plain parenthetical or bracketed note is not mistaken for JSON.
+func extractBalancedJSONSpans(line string) []string {
+	var spans []string
+	for i := 0; i < len(line); i++ {
+		if line[i] != '{' && line[i] != '[' {
+			continue
+		}
+		span, end, ok := scanBalancedJSON(line, i)
+		if !ok {
+			continue
+		}
+		spans = append(spans, span)
+		i = end
+	}
+	return spans
+}
+
+// scanBalancedJSON finds the balanced fragment that starts at s[start] and returns
+// it with the index of its closing byte.
+func scanBalancedJSON(s string, start int) (string, int, bool) {
+	stack := []byte{s[start]}
+	inString := false
+	escaped := false
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			stack = append(stack, c)
+		case '}', ']':
+			open := stack[len(stack)-1]
+			if (c == '}' && open != '{') || (c == ']' && open != '[') {
+				return "", start, false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				span := s[start : i+1]
+				if !strings.ContainsAny(span, `:=",`) {
+					return "", start, false
+				}
+				return span, i, true
+			}
+		}
+	}
+	return "", start, false
 }
 
 // hasStructuredShortToken reports whether a short line still carries a

@@ -4,14 +4,113 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net"
+	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+var discoveredServiceTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+// recordDiscoveredHTTPService registers the origin (scheme://host[:port]) of a real
+// http_request response into the asset graph. Scope is enforced fail-closed: if the
+// intercept rules cannot be read, nothing is written. Deduplication is per run;
+// cross-run idempotency comes from UpsertHTTPService's ON CONFLICT (url).
+func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, _ http.Header, body []byte) {
+	if t == nil || t.as == nil || t.taskID <= 0 || u == nil {
+		return
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	originHost := host
+	switch {
+	case port != "":
+		originHost = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		originHost = "[" + host + "]"
+	}
+	originURL := (&url.URL{Scheme: scheme, Host: originHost}).String()
+
+	t.seenHTTPMu.Lock()
+	seen := t.seenHTTPOrigins[originURL]
+	t.seenHTTPMu.Unlock()
+	if seen {
+		return
+	}
+	// 无法读取拦截规则时按阻断处理：不能在范围未知的情况下把目标带进资产图。
+	blockRules, err := t.as.ListAssetInterceptRules()
+	if err != nil {
+		return
+	}
+	taskBlockRules, allowRules, err := t.as.TaskInterceptRulesSplit(t.taskID)
+	if err != nil {
+		return
+	}
+	blockRules = append(blockRules, taskBlockRules...)
+	domains, ips, urls := assetInterceptCandidates(assetInputItem{Type: "service", URL: originURL})
+	if !db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls).Allowed {
+		return
+	}
+
+	title := ""
+	if m := discoveredServiceTitleRe.FindSubmatch(body); m != nil {
+		title = strings.TrimSpace(html.UnescapeString(string(m[1])))
+		if r := []rune(title); len(r) > 200 {
+			title = string(r[:200])
+		}
+	}
+	sc := statusCode
+	bodyLen := int64(len(body))
+	id, err := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:           originURL,
+		StatusCode:    &sc,
+		ContentLength: &bodyLen,
+		PageTitle:     title,
+		TaskID:        t.taskID,
+	})
+	if err != nil || id <= 0 {
+		return
+	}
+	t.seenHTTPMu.Lock()
+	if t.seenHTTPOrigins == nil {
+		t.seenHTTPOrigins = map[string]bool{}
+	}
+	t.seenHTTPOrigins[originURL] = true
+	t.seenHTTPMu.Unlock()
+	t.anchorOwner(id)
+	var sourceNodeID *int64
+	if t.ownerNode > 0 {
+		nodeID := t.ownerNode
+		sourceNodeID = &nodeID
+	}
+	_ = t.as.SetTaskAssetSource(t.taskID, id, "agent", "http_request 首次响应自动登记", sourceNodeID)
+	ip := ""
+	domain := host
+	if net.ParseIP(host) != nil {
+		ip = host
+		domain = ""
+	}
+	_ = t.as.AddAutoScope(t.taskID, "service", domain, originURL, ip)
+	if t.enrich != nil && domain != "" {
+		t.enrich.ResolveDomain(id, domain)
+	}
+}
 
 // assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
 // URL 的 host 会拆出归类，使「只带 URL」的服务/端点资产也能被 域名/IP 规则命中。

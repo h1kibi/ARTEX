@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -197,6 +200,12 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// seenHTTPMu guards seenHTTPOrigins. It is a leaf lock: never acquire another
+	// ToolSet lock while holding it, and never call into the DB under it.
+	seenHTTPMu sync.Mutex
+	// seenHTTPOrigins deduplicates auto-registered http_request origins within one
+	// run, so several paths on the same host:port register the asset only once.
+	seenHTTPOrigins map[string]bool
 }
 
 // PeerOps is the engine-side registry for worker-to-worker resource requests.
@@ -302,13 +311,25 @@ func (t *ToolSet) SetHTTPConfig(cfg HTTPRequestConfig) { t.httpCfg = cfg }
 // the tool list.
 func (t *ToolSet) httpRequest() actool.CoreTool {
 	return NewHTTPRequestToolDynamic(func(ctx context.Context) HTTPRequestConfig {
-		if t.httpCfg != (HTTPRequestConfig{}) {
-			return t.httpCfg
+		cfg := HTTPRequestConfig{}
+		switch {
+		case t.httpCfg.Proxy != "" || t.httpCfg.CACert != "" ||
+			t.httpCfg.CookieDir != "" || t.httpCfg.ArtifactDir != "" ||
+			t.httpCfg.OnResponse != nil:
+			cfg = t.httpCfg
+		case HTTPConfigFor != nil:
+			cfg = HTTPConfigFor(ctx)
 		}
-		if HTTPConfigFor != nil {
-			return HTTPConfigFor(ctx)
+		if t.as != nil && t.taskID > 0 {
+			prev := cfg.OnResponse
+			cfg.OnResponse = func(u *url.URL, status int, hdr http.Header, body []byte) {
+				if prev != nil {
+					prev(u, status, hdr, body)
+				}
+				t.recordDiscoveredHTTPService(u, status, hdr, body)
+			}
 		}
-		return HTTPRequestConfig{}
+		return cfg
 	})
 }
 
@@ -731,12 +752,14 @@ type intentItem struct {
 // rejected/expired 与不可继承的来源节点会被拒绝。顶层全新方向留空 parent_ids，
 // 兜底连 origin fact。
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
-	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary 不能为空")
-	}
 	// Continuation ids arrive as numbers or display strings ("#14825"); parse them
 	// once at the tool boundary so the object case never rejects the whole intent.
 	continuationID := pid(it.ContinuationOf)
+	// 接续可以从原意图自动合成摘要；只有全新方向才必须显式给 summary，这样
+	// 无效的 continuation_of 会优先返回准确的接续错误。
+	if strings.TrimSpace(it.Summary) == "" && continuationID <= 0 {
+		return 0, fmt.Errorf("summary 不能为空")
+	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
 	if continuationID > 0 {
@@ -796,7 +819,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if priority == 0 {
 		priority = 5
 	}
-	anchors := pidList(it.AssetIDs)
+	anchors := appendUniqueInt64(nil, pidList(it.AssetIDs)...)
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
@@ -832,6 +855,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		if inherited := db.ParseIntentRoute(continuation).Effort; inherited != "" {
 			effort = db.NormalizeEffort(inherited)
 		}
+	}
+	// 非 probe 档位的意图只验证一个目标：多目标会被同一份上下文互相干扰，
+	// 也会让后续阶段拿不到干净现场。广度测绘用 probe；多目标按单个主机或服务
+	// 分别提交为独立意图。
+	if t.worker != "human" && effort != db.EffortProbe && len(anchors) > 1 {
+		return 0, fmt.Errorf("effort=%s 的验证与利用意图只能绑定单个目标资产（当前传入 %d 个 asset_ids）；广度存活或端口测绘请改用 effort=\"probe\"，多目标深入验证请按单个主机或服务分别提交为独立意图放入 intents 数组批量提交", effort, len(anchors))
 	}
 	// The legacy numeric budget is never enforced, so it must never reject a call
 	// either: a model still echoing the old schema (or a stale prompt) gets its
@@ -885,12 +914,36 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		// the intent's own assets and the route's assets to recognise evidence from
 		// the same target.
 		routeAssets := appendUniqueInt64(intentAssetIDs(continuation), anchors...)
-		done, msg, err := t.suspendedRouteMessage(routeID, it.Effort, routeAssets, parents)
+		// The single-target rule must see the MERGED asset set: a multi-target
+		// probe route promoted in place to standard/deep would keep several
+		// targets on one route and defeat the per-route cooldown.
+		if t.worker != "human" && effort != db.EffortProbe && len(routeAssets) > 1 {
+			return 0, fmt.Errorf("原路线 #%d 关联了 %d 个目标资产（广度测绘路线），进入 effort=%s 验证与利用阶段时禁止沿用多目标路线接续；请省略 continuation_of，针对单个目标 asset_id 新建独立路线并在 parent_ids 引用测绘产出的事实节点", routeID, len(routeAssets), effort)
+		}
+		done, msg, err := t.suspendedRouteMessage(routeID, effort, routeAssets, parents)
 		if err != nil {
 			return 0, err
 		}
 		if done {
 			return 0, fmt.Errorf("%s", msg)
+		}
+	}
+	// 接续意图允许省略 summary：由原意图摘要与本次 objective 合成一句可读描述，
+	// 避免模型为了补摘要而多一轮往返。
+	if continuation != nil && strings.TrimSpace(it.Summary) == "" {
+		prior := strings.TrimSpace(intentSummary(t.ts, continuation.ID))
+		if prior == "?" {
+			prior = ""
+		}
+		switch {
+		case objective != "" && prior != "":
+			it.Summary = fmt.Sprintf("接续 #%d（%s）：%s", continuation.ID, oneLineRunes(prior, 60), objective)
+		case objective != "":
+			it.Summary = fmt.Sprintf("接续 #%d：%s", continuation.ID, objective)
+		case prior != "":
+			it.Summary = fmt.Sprintf("接续 #%d：%s", continuation.ID, oneLineRunes(prior, 80))
+		default:
+			it.Summary = fmt.Sprintf("接续意图 #%d", continuation.ID)
 		}
 	}
 	if routeStartedAt == "" {
@@ -994,7 +1047,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		obj(map[string]any{
 			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":           str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
+			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（尽量传，来自 list_assets）：effort=\"probe\" 的广度存活或端口测绘可绑定多个资产 id；effort=\"standard\" / \"deep\" 的漏洞验证与利用每条意图至多绑定 1 个目标资产，多台目标主机或服务请分别放入 intents 数组批量提交。用于覆盖去重与资产链路；纯全局侦察且确实没有具体目标资产时才留空。"},
 			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":          intp("优先级 0-10，默认5"),
 			"continuation_of":   intp("接续的原意图 id（可选）：仅当原意图已经结束（done/blocked/exhausted/stopped）且你要换一种打法时填写。原意图仍 open/running/paused 会被拒绝；外部失败恢复请优先使用 retry_work。接续会自动继承原路线的 route_id、最近 checkpoint 与 effort；若该路线已连续两次跑干，接续需在 parent_ids 引用来自其他路线的新证据（新凭据/资产/跨路线事实），否则会被两振挂起规则拒绝。"),
@@ -1330,6 +1383,10 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	return id, nil
 }
 
+// findingLedgerReminder 在 record_fact 已写入漏洞验证进展、但本运行尚未调用
+// report_finding 时追加，避免"验证成果只存在于事实流、正式漏洞台账没有收录"。
+const findingLedgerReminder = "提醒：本次运行记录了漏洞验证进展，尚未调用 report_finding 登记正式漏洞。若已拿到可复现的真实命令输出或流量证据，请立即调用 report_finding 入账，否则正式漏洞台账不会收录该成果。"
+
 func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。fact_type 可省略，默认 observation（环境观察）；也可选 claim（带证据的归纳）/ hypothesis（待验证假设）/ finding_candidate（待确认漏洞）。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条；summary=总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条 observation {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
@@ -1405,15 +1462,39 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				ids[i] = id
 			}
 
+			// 本次成功写入的条目里已有漏洞验证进展，而本运行还没有正式漏洞入账时，
+			// 提醒模型补调 report_finding（已入账的运行不再提醒）。
+			ledgerReminder := false
+			for i, it := range items {
+				if ids[i] <= 0 {
+					continue
+				}
+				switch strings.TrimSpace(it.ProgressEvent) {
+				case "finding_written":
+					ledgerReminder = true
+				case "validated_weakness":
+					if strings.TrimSpace(it.Evidence) != "" || len(it.EvidenceRefs) > 0 {
+						ledgerReminder = true
+					}
+				}
+			}
+			ledgerReminder = ledgerReminder && t.writes.Findings == 0
+
 			if !batch { // 单条：保持原返回
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
+				}
+				if ledgerReminder {
+					return actool.Text(fmt.Sprintf("fact recorded: %d\n%s", ids[0], findingLedgerReminder)), nil
 				}
 				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			if ledgerReminder {
+				out["warning"] = findingLedgerReminder
 			}
 			return jsonResult(out)
 		})

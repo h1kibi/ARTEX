@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // RunInfo identifies WHICH run a tool call belongs to. Tool assembly only receives
@@ -26,6 +27,10 @@ type RunInfo struct {
 	// autonomous-cycle budget without touching any shared Worker field.
 	Effort    string
 	SessionID string // chat conversation id; empty for task runs
+	// TaskProcesses is the optional task-scoped background process manager shared
+	// across intents of the same task (Bash background_scope="task"). Nil outside
+	// engine-managed task runs.
+	TaskProcesses *actool.Manager
 }
 
 // explorationID reads a store's exploration id, tolerating a nil store (planner and

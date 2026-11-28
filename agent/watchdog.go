@@ -197,18 +197,60 @@ func ParseWatchdogReport(text string) (WatchdogReport, error) {
 }
 
 // parseJSONObject accepts a bare JSON object or one wrapped in a single
-// markdown fence. It does not invent missing fields.
+// markdown fence. It decodes only the first top-level object, so a trailing
+// comma, a second object, a closing fence or prose that contains braces after
+// the object does not break parsing. It does not invent missing fields.
 func parseJSONObject(text string, dst any) error {
 	s := strings.TrimSpace(text)
 	s = strings.TrimPrefix(s, "```json")
 	s = strings.TrimPrefix(s, "```JSON")
 	s = strings.TrimPrefix(s, "```")
-	s = strings.TrimSuffix(s, "```")
 	s = strings.TrimSpace(s)
 	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
+	if start < 0 {
 		return fmt.Errorf("没有找到 JSON 对象")
 	}
-	return json.Unmarshal([]byte(s[start:end+1]), dst)
+	dec := json.NewDecoder(strings.NewReader(stripJSONTrailingCommas(s[start:])))
+	return dec.Decode(dst)
+}
+
+// stripJSONTrailingCommas removes a comma that directly precedes a closing
+// brace or bracket outside a JSON string literal. Commas inside string values
+// are preserved verbatim, and escape sequences are honored, so embedded text
+// such as "a,b}" survives untouched.
+func stripJSONTrailingCommas(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inString := false
+	escaped := false
+	for i := range len(s) {
+		c := s[i]
+		if inString {
+			b.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+				j++
+			}
+			if j < len(s) && (s[j] == '}' || s[j] == ']') {
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }

@@ -18,6 +18,29 @@ func TestParseWatchdogReport(t *testing.T) {
 	}
 }
 
+func TestParseWatchdogReportToleratesTrailingNoise(t *testing.T) {
+	base := `{"classification":"continue","summary":"工具仍有输出","evidence":["阶段是工具","最近两分钟有结果"],"confidence":"medium","recommended_action":"none","reason":"正常长任务"}`
+	cases := []struct{ name, text string }{
+		{"object ends with comma", base + ","},
+		{"trailing comma inside object", `{"classification":"continue","summary":"工具仍有输出","evidence":["阶段是工具","最近两分钟有结果"],"confidence":"medium","recommended_action":"none","reason":"ok",}`},
+		{"two consecutive objects", base + "\n" + `{"classification":"terminate","summary":"任务结束","evidence":[],"confidence":"high","recommended_action":"kill","reason":"完成"}`},
+		{"fence with prose braces", "```json\n" + base + "\n```\n补充说明：当前阶段 {tool} 正常"},
+	}
+	for _, tc := range cases {
+		report, err := ParseWatchdogReport(tc.text)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if report.Classification != WatchdogContinue || len(report.Evidence) != 2 {
+			t.Errorf("%s: report=%+v", tc.name, report)
+		}
+	}
+	if _, err := ParseWatchdogReport(`{"classification":`); err == nil {
+		t.Fatal("broken JSON accepted")
+	}
+}
+
 func TestParseWatchdogReportRejectsInvalidContract(t *testing.T) {
 	cases := []string{
 		`not json`,

@@ -335,7 +335,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 - 不夸大：只是“看起来可能”“待验证”就不要填这些高价值事件，用 hypothesis / finding_candidate 交接。
 
 
-**退场副作用清理**：本次运行自己建的临时端口/监听、后台子进程、临时上传的文件、一次性会话，退出前清理掉（尤其是 run_in_background 起的进程与你自己开的端口转发），别把 409/占坑留给下一条意图。
+**退场副作用清理**：本次运行自己建的临时端口/监听、后台子进程、临时上传的文件、一次性会话，退出前清理掉（尤其是 run_in_background 起的进程与你自己开的端口转发），别把 409/占坑留给下一条意图。run_in_background=true 默认 background_scope="intent"：这些临时监听与脚本随本意图退出自动终止。只有受命建立任务级共享 VPN、SSH 代理或端口转发隧道时，才传 background_scope="task"；该进程跨意图存活，任务暂停、完成或删除时由平台统一回收，后续业务意图复用共享隧道时严禁终止它。
 
 完成本意图后用一句话总结你做了什么、写回了哪些事实。`
 
@@ -821,6 +821,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		MaxToolOutputChars: workerMaxOutputChars,
 		Compaction:         workerCompactionConfig(effWindow), // long tool-heavy runs stay within the window
 		Todos:              actool.NewTodoStore(),             // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		SharedTasks:        ri.TaskProcesses,                  // 任务级后台进程（Bash background_scope="task"），跨意图共享
 		NonStreaming:       w.nonStreaming(),                  // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:          w.maxTokens(),                     // 0 = 不发上限,由服务端默认值决定
 	}

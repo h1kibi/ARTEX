@@ -6,6 +6,24 @@
 
 #### 新增的功能
 
+- **回合边界消息排空与看护分级投递**：`third_party/norma/harness` 新增 `TurnMessageDrainer` 接口与 `QueryInput.DrainPending`，
+  在工具结果、`Result.Extra` 与后台任务通知入列后立即排空待发提醒，消除长命令运行期间到达提示时的额外推理空耗；
+  `server/engine.go` 按消息来源与工具耗时风险分级：图谱写回工具对全部来源放行，`watchdog` 压力提示对 `Write`、`Edit`、
+  `Read`、`LS` 本机瞬时文件操作放行并在回合末尾注入“上一轮工具已执行完毕”提醒，对 `Bash`、`http_request`、`WebFetch`
+  与 MCP 等慢速或出网工具维持 `PreToolUse` 即时阻断。
+- **任务级后台进程作用域（`background_scope`）**：`Bash` 后台模式新增可选参数 `background_scope: "intent" | "task"`
+  （默认 `"intent"`，随单条意图会话结束回收）；`server.Task` 挂载任务级 `*actool.Manager`（`shared_N` 独立编号空间），
+  `TaskOutput`、`TaskList` 与 `TaskStop` 支持跨意图读取与管理共享进程，并在任务暂停、终态结束、删除及服务退出时整树回收。
+- **受控自动资产登记与单目标利用约束**：任务上下文中的 `http_request` 首次收到新 `scheme://host[:port]` 的真实服务响应时，
+  经全局与任务级 `AssetInterceptRule` 门禁校验后幂等登记基础 `service`/`ip` 资产（`enrich` 的 HTTP 探针同步补齐拦截门禁）；
+  `add_intent` 对非人工来源的 `standard`/`deep` 意图限制绑定单个目标资产，`probe` 广度测绘保持多资产支持；接续意图省略
+  `summary` 时按前序意图与 `objective` 自动合成可读摘要。
+- **漏洞写回闭环提醒与战略里程碑常驻**：`record_fact` 记录 `finding_written` 或带证据的 `validated_weakness` 且本运行尚未调用
+  `report_finding` 时，在返回结果附加补登提醒；`plannerOverviewData()` 新增独立于 `recent_facts` 10 条窗口与冷区折叠的
+  `milestones` 常驻摘要列表，并纳入 `12,288` 字节确定性裁剪顺序。
+- **行内反引号与平衡 JSON 证据锚点**：`agent.ExtractEvidenceAnchors` 在整行特征之外新增提取单反引号回显片段与感知字符串转义的
+  平衡 `{...}`/`[...]` 片段，保留 16 字符长度门槛、命令前缀过滤与登录页排除；`ShellDialectNote` 补充空参 `echo;` 与
+  PowerShell 7 三元运算符 `? :` 语法提示，`skills/api-recon/SKILL.md` 补充 `jadx --no-res` 反编译约束。
 - **Windows 默认本机 PowerShell 执行**：`config.WSLBackend` 在未显式配置 `wsl_distro` 时返回本机后端（`disabled=true`），
   `Bash` 与 `shell_open` 优先选择 `pwsh.exe`，所有本机命令前置输入输出编码为无 BOM UTF-8、静默进度条与移除
   `curl`/`wget` 别名的初始化；`actool.ShellDialectNote` 按当前生效后端分别注入 `server/assembly.go` 装配的 `Bash`
@@ -126,6 +144,8 @@
 
 #### 修复的问题
 
+- **Watchdog 裁决 JSON 尾随噪声解析失败**：`agent/watchdog.go` 的 `parseJSONObject` 改为去除对象外围尾随逗号后使用
+  `json.NewDecoder` 解码首个顶层对象，兼容尾随逗号、连续双对象以及代码围栏后含花括号的说明文字，`Validate()` 字段校验不变。
 - **任务授权会话的旁路快照被拒**：`side_question_sessions` 的校验原要求会话行的 `task_id` 为空，而绑定任务的会话
   同时携带两个身份，快照写入持续被拒并以 250ms 节奏重试，日志被同一条错误灌满。校验放宽为「会话行不得携带
   exploration/intent，任务行必须有 exploration」；新增 `migrateSideSessionConstraint` 按解析出的表在启动时迁移旧库；

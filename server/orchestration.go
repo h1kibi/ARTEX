@@ -689,7 +689,7 @@ func (s *Server) seedHTTPRequestBindingsAndIntercept() {
 // SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
-const toolSchemaRefreshFlag = "tool_schema_refresh_v18_http_cn_defaults"
+const toolSchemaRefreshFlag = "tool_schema_refresh_v19_v2_1128"
 
 func (s *Server) refreshBuiltinToolSchemas() {
 	const flag = toolSchemaRefreshFlag
@@ -861,7 +861,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_strategic_view_v7"
+	const flag = "planner_prompt_strategic_view_v8"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -905,7 +905,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_generic_tunnel_v11"
+	const flag = "worker_prompt_task_bg_scope_v12"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -523,7 +524,9 @@ func TestAddIntentInheritsRouteAndCheckpointBudget(t *testing.T) {
 
 func parseRecordedID(t *testing.T, out string) int64 {
 	t.Helper()
-	raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "fact recorded: "))
+	// record_fact 可能附带 report_finding 闭环提醒，首行仍固定为 fact recorded: <id>。
+	firstLine := strings.SplitN(strings.TrimSpace(out), "\n", 2)[0]
+	raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(firstLine), "fact recorded: "))
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
 		t.Fatalf("parse recorded id from %q: %v", out, err)
@@ -832,5 +835,166 @@ func TestAddIntentContinuationAcceptsStringID(t *testing.T) {
 	}
 	if got := db.ParseIntentRoute(next).RouteID; got != wantRoute {
 		t.Fatalf("continuation route=%d want %d", got, wantRoute)
+	}
+}
+
+// 非 probe 档位只验证一个目标；probe 可以铺多目标；重复 id 去重后按单目标处理；
+// 人工来源不受该限制。
+func TestAddIntentSingleTargetForValidationTiers(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("single target intents", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	as := d.Assets()
+	first, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://single-a.example.test/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://single-b.example.test/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM assets WHERE root_domain = 'example.test' OR domain LIKE '%example.test'`)
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(as, d.Companies())
+
+	for _, effort := range []string{db.EffortStandard, db.EffortDeep} {
+		res := callWrite(t, ts.addIntent(), fmt.Sprintf(
+			`{"summary":"test two targets at %s","asset_ids":[%d,%d],"effort":%q}`,
+			effort, first, second, effort))
+		if !res.IsError || !strings.Contains(res.Flatten(), `effort="probe"`) || !strings.Contains(res.Flatten(), "intents") {
+			t.Fatalf("%s multi-target intent result=%s, want rewrite guidance mentioning probe and intents", effort, res.Flatten())
+		}
+	}
+
+	probe := callWrite(t, ts.addIntent(), fmt.Sprintf(
+		`{"summary":"probe both targets","asset_ids":[%d,%d],"effort":%q}`,
+		first, second, db.EffortProbe))
+	if probe.IsError {
+		t.Fatalf("probe multi-target intent rejected: %s", probe.Flatten())
+	}
+	probeID, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(probe.Flatten(), "intent created: ")), 10, 64)
+	if err != nil || probeID <= 0 {
+		t.Fatalf("probe id decode: %v %q", err, probe.Flatten())
+	}
+	if err := store.SetIntentState(probeID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	promoted := callWrite(t, ts.addIntent(), `{"continuation_of":`+itoa(probeID)+`,"effort":"standard","summary":"promote multi-target probe route"}`)
+	if !promoted.IsError || !strings.Contains(promoted.Flatten(), "禁止沿用多目标路线接续") || !strings.Contains(promoted.Flatten(), "新建独立路线") {
+		t.Fatalf("multi-target probe continuation promoted to standard: %s", promoted.Flatten())
+	}
+	if res := callWrite(t, ts.addIntent(), fmt.Sprintf(
+		`{"summary":"duplicate ids collapse to one target","asset_ids":[%d,%d],"effort":%q}`,
+		first, first, db.EffortStandard)); res.IsError {
+		t.Fatalf("duplicate asset ids were not deduplicated: %s", res.Flatten())
+	}
+
+	human := NewToolSet(store, "human")
+	human.SetTaskID(task.ID)
+	human.SetAssetStore(as, d.Companies())
+	if res := callWrite(t, human.addIntent(), fmt.Sprintf(
+		`{"summary":"human direct multi-target lane","asset_ids":[%d,%d],"effort":%q}`,
+		first, second, db.EffortDeep)); res.IsError {
+		t.Fatalf("human multi-target intent rejected: %s", res.Flatten())
+	}
+}
+
+// 只给 continuation_of 与 objective 时，add_intent 自动合成可读摘要；全新方向
+// 省略 summary 仍然被拒绝。
+func TestAddIntentContinuationSynthesizesSummary(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("continuation summary", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "planner")
+
+	first, err := ts.addOneIntent(intentItem{Summary: "enumerate login handlers", Objective: "发现可注入入口"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(first, "done"); err != nil {
+		t.Fatal(err)
+	}
+	res := callWrite(t, ts.addIntent(), `{"continuation_of":`+itoa(first)+`,"objective":"验证 UNION 注入"}`)
+	if res.IsError {
+		t.Fatalf("continuation without summary rejected: %s", res.Flatten())
+	}
+	nextID, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(res.Flatten(), "intent created: ")), 10, 64)
+	if err != nil || nextID <= 0 {
+		t.Fatalf("continuation id decode: %v %q", err, res.Flatten())
+	}
+	next, err := store.GetNode(nextID)
+	if err != nil || next == nil {
+		t.Fatalf("continuation intent: %v", err)
+	}
+	summary := strings.TrimSpace(db.ParseFactPayload(next.Payload).Summary)
+	if summary == "" || !strings.Contains(summary, "接续 #") || !strings.Contains(summary, "验证 UNION 注入") {
+		t.Fatalf("synthesized summary=%q missing continuation or objective", summary)
+	}
+
+	if res := callWrite(t, ts.addIntent(), `{"objective":"no summary and no continuation"}`); !res.IsError || !strings.Contains(res.Flatten(), "summary 不能为空") {
+		t.Fatalf("new intent without summary accepted: %s", res.Flatten())
+	}
+}
+
+// record_fact 写入漏洞验证进展但本运行尚未调用 report_finding 时，单条与批量
+// 返回都带闭环提醒；正式漏洞入账后不再提醒。
+func TestRecordFactRemindsUnledgeredFindingProgress(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("finding ledger reminder", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "worker")
+	ts.SetTaskID(task.ID)
+	intentID, err := ts.addOneIntent(intentItem{Summary: "validate injection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetOwnerNode(intentID)
+	if _, err := store.AppendActivity(db.Activity{
+		NodeID: &intentID, Worker: "worker", Kind: "tool_result", Tool: "Bash",
+		Summary: "sqlmap -> injectable parameter id",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tool := ts.recordFact()
+
+	single := callWrite(t, tool, `{"summary":"id parameter is injectable","progress_event":"finding_written"}`)
+	if single.IsError || !strings.Contains(single.Flatten(), "report_finding") {
+		t.Fatalf("single fact did not remind report_finding: %s", single.Flatten())
+	}
+	batch := callWrite(t, tool, `{"facts":[{"summary":"reflected XSS confirmed","progress_event":"validated_weakness","evidence":"payload reflected in response"}]}`)
+	if batch.IsError {
+		t.Fatalf("batch fact rejected: %s", batch.Flatten())
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(batch.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if warning, _ := out["warning"].(string); !strings.Contains(warning, "report_finding") {
+		t.Fatalf("batch fact did not remind report_finding: %s", batch.Flatten())
+	}
+
+	finding := callWrite(t, ts.addFinding(), `{"vulnclass":"TEST","severity":"low","summary":"legacy report","evidence":"fixture output"}`)
+	if finding.IsError || !strings.HasPrefix(finding.Flatten(), "finding recorded: ") {
+		t.Fatalf("report_finding failed: %s", finding.Flatten())
+	}
+	after := callWrite(t, tool, `{"summary":"another validated weakness","progress_event":"finding_written"}`)
+	if after.IsError || strings.Contains(after.Flatten(), "report_finding") {
+		t.Fatalf("ledgered run still reminded report_finding: %s", after.Flatten())
 	}
 }

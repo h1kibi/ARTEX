@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -108,10 +109,75 @@ func TestPlannerOverviewRespects12KBBudget(t *testing.T) {
 	if !ok || len(creds) == 0 {
 		t.Fatalf("reusable_credentials missing or empty: %#v", out["reusable_credentials"])
 	}
-	for _, key := range []string{"open_intents", "running_intents", "finding_list", "routes", "recent_facts"} {
+	for _, key := range []string{"open_intents", "running_intents", "finding_list", "routes", "recent_facts", "milestones"} {
 		if _, ok := out[key]; !ok {
 			t.Fatalf("planner overview lost required key %q", key)
 		}
+	}
+	if _, ok := out["milestones"].([]map[string]any); !ok {
+		t.Fatalf("milestones is not a typed list: %#v", out["milestones"])
+	}
+}
+
+// 高价值里程碑即使滚出 recent_facts 的 10 条窗口，也必须留在 milestones 中。
+func TestPlannerOverviewKeepsMilestonesBeyondRecentFactsWindow(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("milestone persistence", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	store := d.Exploration(task.ExplorationID)
+
+	milestone, err := store.AddNode(db.KindFact, map[string]any{
+		"fact_type":      db.FactTypeObservation,
+		"summary":        "获得目标数据库管理员权限",
+		"progress_event": "privilege_change",
+	}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 15 {
+		if _, err := store.AddNode(db.KindFact, map[string]any{
+			"fact_type": db.FactTypeObservation,
+			"summary":   fmt.Sprintf("ordinary observation %d", i),
+		}, 5, "confirmed", "worker", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	out := ts.plannerOverviewData()
+	recent, _ := out["recent_facts"].([]map[string]any)
+	for _, f := range recent {
+		if id, _ := f["id"].(int64); id == milestone {
+			t.Fatalf("milestone %d still occupies the recent_facts window", milestone)
+		}
+	}
+	milestones, ok := out["milestones"].([]map[string]any)
+	if !ok {
+		t.Fatalf("milestones missing: %#v", out["milestones"])
+	}
+	found := false
+	for _, m := range milestones {
+		if id, _ := m["id"].(int64); id != milestone {
+			continue
+		}
+		found = true
+		if !strings.Contains(fmt.Sprint(m["summary"]), "数据库管理员权限") {
+			t.Fatalf("milestone summary lost: %#v", m)
+		}
+		if m["progress_event"] != "privilege_change" {
+			t.Fatalf("milestone progress_event=%v", m["progress_event"])
+		}
+	}
+	if !found {
+		t.Fatalf("milestone %d missing from milestones: %#v", milestone, milestones)
+	}
+	if raw, err := json.Marshal(out); err != nil || len(raw) > plannerOverviewMaxBytes {
+		t.Fatalf("overview bytes=%d err=%v limit=%d", len(raw), err, plannerOverviewMaxBytes)
 	}
 }
 

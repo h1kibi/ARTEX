@@ -68,9 +68,15 @@ type Task struct {
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
+	dataDir              string                 `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
+
+	// bgMu is a leaf lock guarding bgTasks. Holding it must never acquire m.mu,
+	// lifecycleMu or steerMu, because task cleanup runs outside those locks.
+	bgMu    sync.Mutex      `json:"-"`
+	bgTasks *actool.Manager `json:"-"`
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -125,6 +131,53 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+	}
+}
+
+// TaskManager returns the task-scoped background process manager shared across
+// this task's intents (Bash background_scope="task"). It is created lazily; a
+// nil receiver yields nil so callers need no extra guard.
+func (t *Task) TaskManager() *actool.Manager {
+	if t == nil {
+		return nil
+	}
+	t.bgMu.Lock()
+	defer t.bgMu.Unlock()
+	if t.bgTasks == nil {
+		var (
+			mgr *actool.Manager
+			err error
+		)
+		if strings.TrimSpace(t.dataDir) != "" {
+			mgr, err = actool.NewManagerInDir(filepath.Join(t.dataDir, "tasks", t.ID, ".bg-tasks"), "shared")
+		} else {
+			// Tests may construct a Task without a data directory; the temp-dir
+			// fallback keeps that shape working without exposing it to the host.
+			mgr, err = actool.NewManagerWithPrefix("artex-task-"+t.ID, "shared")
+		}
+		if err != nil {
+			log.Printf("[task %s] 创建任务级后台进程管理器失败: %v", t.ID, err)
+			return nil
+		}
+		t.bgTasks = mgr
+	}
+	return t.bgTasks
+}
+
+// CleanupTaskManager terminates every task-scoped background process, removes the
+// manager's temporary directory, and clears the field. Clearing it lets a task
+// resumed after a pause create a fresh manager on the next TaskManager call.
+// Callers must not hold m.mu, lifecycleMu or steerMu while invoking this.
+func (t *Task) CleanupTaskManager() {
+	if t == nil {
+		return
+	}
+	t.bgMu.Lock()
+	mgr := t.bgTasks
+	t.bgTasks = nil
+	t.bgMu.Unlock()
+	if mgr != nil {
+		mgr.Cleanup()
 	}
 }
 
@@ -994,6 +1047,17 @@ func (m *Manager) Close() error {
 	// Pooled MCP clients (browsers, npx trees) are process-scoped, not task-scoped,
 	// so shutdown is the one place that must reap all of them.
 	mcpPoolInstance().CloseAll()
+	// Collect the live tasks under m.mu, then kill their task-scoped background
+	// processes outside the lock: Cleanup waits for process teardown.
+	m.mu.Lock()
+	tasks := make([]*Task, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		tasks = append(tasks, t)
+	}
+	m.mu.Unlock()
+	for _, t := range tasks {
+		t.CleanupTaskManager()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1220,6 +1284,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t.dataDir = m.dir
 	m.wireTaskAssetRules(t)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
@@ -1420,6 +1485,7 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t.dataDir = m.dir
 		m.wireTaskAssetRules(t)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
@@ -1715,6 +1781,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		return won, err
 	}
 	m.mu.Lock()
+	var finished *Task
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
@@ -1722,8 +1789,14 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 				state.CompletedAt = time.Now().Unix()
 			}
 		})
+		finished = t
 	}
 	m.mu.Unlock()
+	if finished != nil {
+		// Terminal writer won the CAS; reclaim task-scoped background processes
+		// outside m.mu (Cleanup waits for process teardown).
+		finished.CleanupTaskManager()
+	}
 	return true, nil
 }
 
@@ -1739,6 +1812,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	if err := m.pg.SetStatus(n, status); err != nil {
 		return err
 	}
+	var finished *Task
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
@@ -1753,8 +1827,16 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 				state.CompletedAt = 0
 			}
 		})
+		if pgdb.IsTerminal(status) {
+			finished = t
+		}
 	}
 	m.mu.Unlock()
+	if finished != nil {
+		// Terminate the task-scoped background processes after the lock is released:
+		// Cleanup waits for process teardown and must not run under m.mu.
+		finished.CleanupTaskManager()
+	}
 	return nil
 }
 
@@ -1776,6 +1858,16 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	if registered == nil {
 		m.forgetTask(id, n)
 		return result, nil
+	}
+
+	// Reclaim task-scoped background process handles BEFORE renaming the task
+	// workspace: a running child holds its working directory open, which makes
+	// the rename fail with "Access is denied" on Windows.
+	m.mu.RLock()
+	liveTask := m.tasks[id]
+	m.mu.RUnlock()
+	if liveTask != nil {
+		liveTask.CleanupTaskManager()
 	}
 
 	var fileStage *taskFileDeleteStage
@@ -1865,6 +1957,7 @@ func rollbackTaskDelete(cause error, trafficStage *traffic.HostDeleteStage, file
 
 func (m *Manager) forgetTask(id string, numericID int64) {
 	m.mu.Lock()
+	victim := m.tasks[id]
 	delete(m.tasks, id)
 	for _, task := range m.tasks {
 		task.updateLifecycle(func(state *taskLifecycleState) {
@@ -1885,6 +1978,9 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 		}
 	}
 	m.mu.Unlock()
+	if victim != nil {
+		victim.CleanupTaskManager()
+	}
 }
 
 type stagedTaskPath struct {

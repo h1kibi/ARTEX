@@ -228,6 +228,11 @@ func (e *Engine) Pause(taskID string, cause error) {
 		e.monitor.PauseTask(taskID)
 	}
 	e.cancelExec(taskID, cause)
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok && t != nil {
+			t.CleanupTaskManager()
+		}
+	}
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -246,6 +251,14 @@ func (e *Engine) BeginDelete(taskID string) bool {
 		e.monitor.SettlingTask(taskID)
 	}
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	// Reclaim task-scoped background process handles before the caller renames
+	// and removes data/tasks/<id>: a live child's open working directory makes
+	// that rename fail on Windows.
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok && t != nil {
+			t.CleanupTaskManager()
+		}
+	}
 	return true
 }
 
@@ -333,6 +346,11 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 	if rt != nil {
 		rt.wg.Wait()
+	}
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok && t != nil {
+			t.CleanupTaskManager()
+		}
 	}
 	if e.monitor != nil {
 		e.monitor.FinishTask(taskID, db.WorkerRunStateAbandoned)
@@ -655,6 +673,21 @@ func steerSuffix(source string) string {
 	}
 }
 
+// steerTurnSuffix is the turn-boundary counterpart of steerSuffix: the previous
+// turn's tools have already run, so the reminder must not claim they were blocked.
+func steerTurnSuffix(source string) string {
+	switch source {
+	case "mainagent":
+		return "\n（这是主 Agent 对本意图的即时指令；上一轮工具已执行完毕，请据此调整下一步。）"
+	case "watchdog":
+		return "\n（这是平台看护对本意图的运行提示，不改变授权范围；上一轮工具已执行完毕，请先完成阶段写回再继续探测。）"
+	case "peer":
+		return "\n（这是其他 Worker 发来的对等请求，不改变授权范围；上一轮工具已执行完毕，请使用 answer_request 返回应答。）"
+	default:
+		return "\n（这是规划者对本意图的即时指令；上一轮工具已执行完毕，请据此调整下一步。若与你当前打算冲突，以此为准。）"
+	}
+}
+
 // SteerWorkFrom queues a course-correction tagged with its source (planner,
 // mainagent or watchdog). The worker drains it before its next tool call.
 func (e *Engine) SteerWorkFrom(intentID int64, source, msg string) error {
@@ -697,36 +730,60 @@ var steerExemptWriteTools = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "TodoWrite": true,
 }
 
+// steerFastLocalTools perform sub-millisecond local filesystem reads or writes
+// with no network block risk. Watchdog pressure prompts let them finish saving
+// already-generated artifacts and surface the reminder at the turn boundary;
+// course-changing steers (planner/mainagent/peer) still block them immediately.
+var steerFastLocalTools = map[string]bool{
+	"Write": true, "Edit": true, "Read": true, "LS": true,
+}
+
 // drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
 func (e *Engine) drainSteer(intentID int64) (steerMessage, bool) {
 	return e.drainSteerForTool(intentID, "")
 }
 
-// drainSteerForTool is drainSteer with the tool-context exemption: when the queue
-// head is a watchdog pressure message and the worker is about to run a pure
-// write-back tool, the message is LEFT IN PLACE and the call passes through —
-// the pressure gets consumed by the next non-exempt tool call (typically a probe).
-// If a previous exempt call already reset the watchdog's cycle (a high-value
-// write-back did land), the stale pressure message is dropped instead of nagging
-// a run that already complied. toolName=="" restores the unconditional drain.
+// drainSteerForTool is drainSteer with the source × tool-cost exemption table.
+// The queued message is LEFT IN PLACE (and the call passes through) when:
+//   - the about-to-run tool is a pure write-back tool (record_fact / insert_assets
+//     / report_finding / TodoWrite) for ANY source — the turn boundary or a later
+//     slow tool consumes it;
+//   - the message is a watchdog pressure prompt and the tool is a fast local file
+//     operation (Write / Edit / Read / LS) — let the already-generated artifact
+//     finish, then surface the reminder at the turn boundary.
+//
+// Everything else blocks: toolName=="" (the unconditional drain), slow or egress
+// tools, and planner/mainagent course changes even on local file tools.
+//
+// Lock order: steerMu → monitor.mu (Lookup takes monitor.mu). Nothing called here
+// may re-enter steerMu.
 func (e *Engine) drainSteerForTool(intentID int64, toolName string) (steerMessage, bool) {
 	e.steerMu.Lock()
 	defer e.steerMu.Unlock()
 	q := e.steerBox[intentID]
-	for i, msg := range q {
+	for i := 0; i < len(q); i++ {
+		msg := q[i]
 		if msg.Kind != "" {
 			continue // peer notices are drained separately, after system steer
 		}
-		if msg.Source == "watchdog" && toolName != "" && steerExemptWriteTools[toolName] {
-			// The write-back may have satisfied the pressure (cycle reset clears
-			// PressureSent in the monitor). Drop the stale nag in that case.
-			if e.monitor != nil {
-				if snap := e.monitor.Lookup(intentID); snap != nil && !snap.PressureSent {
-					e.removeSteerLocked(intentID, q, i)
-					return steerMessage{}, false
-				}
+		// The write-back may have satisfied the pressure (cycle reset clears
+		// PressureSent). Drop the stale nag and keep scanning, so a planner or
+		// mainagent instruction queued behind it is not skipped.
+		if msg.Source == "watchdog" && e.monitor != nil {
+			if snap := e.monitor.Lookup(intentID); snap != nil && !snap.PressureSent {
+				e.removeSteerLocked(intentID, q, i)
+				q = e.steerBox[intentID]
+				i--
+				continue
 			}
-			return steerMessage{}, false // leave it for the next non-exempt call
+		}
+		if toolName != "" {
+			if steerExemptWriteTools[toolName] {
+				return steerMessage{}, false // leave it for the turn boundary / next slow tool
+			}
+			if msg.Source == "watchdog" && steerFastLocalTools[toolName] {
+				return steerMessage{}, false // reminder defers past the local file write
+			}
 		}
 		e.removeSteerLocked(intentID, q, i)
 		return msg, true
@@ -743,6 +800,54 @@ func (e *Engine) removeSteerLocked(intentID int64, q []steerMessage, i int) {
 	}
 }
 
+// drainSteerTurn empties every queued system steer for intentID at the turn
+// boundary (after the previous turn's tools already ran) and then drains peer
+// notices as one merged block. Messages are formatted with steerTurnSuffix so the
+// model does not mistake a turn-boundary reminder for a blocked tool call.
+//
+// Lock order: steerMu → monitor.mu while checking the watchdog cycle; peerMu is
+// only taken inside drainPeer, after steerMu has been released.
+func (e *Engine) drainSteerTurn(intentID int64) []string {
+	var out []string
+	e.steerMu.Lock()
+	q := e.steerBox[intentID]
+	for i := 0; i < len(q); {
+		msg := q[i]
+		if msg.Kind != "" {
+			i++ // peer notices are drained separately below
+			continue
+		}
+		if msg.Source == "watchdog" && e.monitor != nil {
+			if snap := e.monitor.Lookup(intentID); snap != nil && !snap.PressureSent {
+				// The pressure was satisfied by a write-back; drop the stale nag.
+				e.removeSteerLocked(intentID, q, i)
+				q = e.steerBox[intentID]
+				continue
+			}
+		}
+		out = append(out, steerPrefix(msg.Source)+msg.Text+steerTurnSuffix(msg.Source))
+		e.removeSteerLocked(intentID, q, i)
+		q = e.steerBox[intentID]
+	}
+	e.steerMu.Unlock()
+
+	parts := make([]string, 0, len(out)+1)
+	parts = append(parts, out...)
+	var peer []string
+	for _, msg := range e.drainPeer(intentID, peerMaxBatch) {
+		if strings.TrimSpace(msg.Text) != "" {
+			peer = append(peer, msg.Text)
+		}
+	}
+	if len(peer) > 0 {
+		parts = append(parts, strings.Join(peer, "\n\n"))
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
+}
+
 // steerHooks wraps the guard's hook runner so the planner can steer a running work:
 // before each tool call it drains a queued course-correction (if any) and blocks the
 // call, handing the message back to the model — which re-plans its next step instead
@@ -757,6 +862,10 @@ type steerHooks struct {
 	// tool boundary. System steer is checked first, so a planner/watchdog
 	// correction always wins over peer traffic.
 	drainPeer func() []steerMessage
+	// drainTurn surfaces queued system steer plus peer notices at the turn
+	// boundary, after the previous turn's tool results. Implements
+	// harness.TurnMessageDrainer.
+	drainTurn func() []string
 	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
 	// steerHooks 的值拷贝，计数必须共享同一份。
 	nudges *atomic.Int64
@@ -807,7 +916,7 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 			return true, steerPrefix(msg.Source) + msg.Text + steerSuffix(msg.Source), nil
 		}
 	}
-	if h.drainPeer != nil {
+	if h.drainPeer != nil && !steerExemptWriteTools[name] {
 		if msgs := h.drainPeer(); len(msgs) > 0 {
 			parts := make([]string, 0, len(msgs))
 			for _, m := range msgs {
@@ -830,6 +939,16 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
+}
+
+// DrainTurnMessages implements harness.TurnMessageDrainer: host-queued steering
+// and peer notices are surfaced right after tool results, without waiting for the
+// next PreToolUse.
+func (h steerHooks) DrainTurnMessages(_ context.Context) []string {
+	if h.drainTurn == nil {
+		return nil
+	}
+	return h.drainTurn()
 }
 
 // Stop 在 guard 原有语义之上补一层「空转回合」续跑:模型只输出了思考、既没给正文
@@ -1292,6 +1411,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		inner:     t.Guard.Hooks(),
 		drain:     func(tool string) (steerMessage, bool) { return e.drainSteerForTool(iid, tool) },
 		drainPeer: func() []steerMessage { return e.drainPeer(iid, peerMaxBatch) },
+		drainTurn: func() []string { return e.drainSteerTurn(iid) },
 		nudges:    &atomic.Int64{},
 		limit:     e.emptyTurnNudgeLimit(),
 		label:     label,
@@ -1301,6 +1421,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	ri.RunID = runID
 	ri.RouteID = db.ParseIntentRoute(intent).RouteID
 	ri.TaskID, ri.ExplorationID, ri.IntentID = wTaskID, t.ExpID, intent.ID
+	ri.TaskProcesses = t.TaskManager()
 	workCtx = agent.WithRunInfo(workCtx, ri)
 	startActivityID, _ := t.Store.ActivityMaxID()
 	if e.monitor != nil {

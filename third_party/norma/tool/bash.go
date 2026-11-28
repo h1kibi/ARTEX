@@ -33,7 +33,7 @@ func ShellDialectNote(wslActive bool) string {
 	if runtime.GOOS != "windows" || wslActive {
 		return ""
 	}
-	return "当前命令在本机 Windows PowerShell 中执行：控制台输入输出已设为无 BOM 的 UTF-8；`curl`、`python`、`ssh` 直接调用本机程序；多条命令使用 `;` 串联，屏蔽错误输出使用 `2>$null`；多行或复杂逻辑使用 Write 工具写入 `.py` 脚本后执行 `python script.py`。不要使用 POSIX 的 `<<'EOF'` 或 `/dev/null`。"
+	return "当前命令在本机 Windows PowerShell 中执行：控制台输入输出已设为无 BOM 的 UTF-8；`curl`、`python`、`ssh` 直接调用本机程序；多条命令使用 `;` 串联，屏蔽错误输出使用 `2>$null`；多行或复杂逻辑使用 Write 工具写入 `.py` 脚本后执行 `python script.py`。不要使用 POSIX 的 `<<'EOF'`、`/dev/null`、空参 `echo;`（输出空行改用 `Write-Output \"\"`）或 PowerShell 7 专有的三元运算符 `? :`（改用 `if (...) { ... } else { ... }`）。"
 }
 
 // NewBash builds the Bash tool: run a shell command with a timeout, optionally in
@@ -49,6 +49,11 @@ func NewBash() CoreTool {
 		props["run_in_background"] = map[string]any{
 			"type":        "boolean",
 			"description": "Run in the background and return immediately; read its output later with TaskOutput or Read, and you are notified when it completes.",
+		}
+		props["background_scope"] = map[string]any{
+			"type":        "string",
+			"enum":        []any{"intent", "task"},
+			"description": "Lifecycle scope when run_in_background is true: \"intent\" (default, terminated when the current session ends) or \"task\" (shared across intents in the same task, terminated when the task pauses, finishes, or is deleted).",
 		}
 		desc += " Set run_in_background to return immediately and read the output later."
 	}
@@ -84,6 +89,7 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		Command         string `json:"command"`
 		TimeoutMS       int    `json:"timeout_ms"`
 		RunInBackground bool   `json:"run_in_background"`
+		BackgroundScope string `json:"background_scope"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
@@ -99,9 +105,21 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		}
 	}
 
+	scope := strings.TrimSpace(in.BackgroundScope)
+	if scope == "" {
+		scope = "intent"
+	}
+	if scope != "intent" && scope != "task" {
+		return Errorf(fmt.Sprintf("Error: invalid background_scope %q (want \"intent\" or \"task\")", in.BackgroundScope)), nil
+	}
+	if !in.RunInBackground && strings.TrimSpace(in.BackgroundScope) != "" && scope == "task" {
+		return Errorf("Error: background_scope=\"task\" requires run_in_background=true"), nil
+	}
+
 	// Background-capable path: requires a task manager on the context.
-	if tc != nil && tc.Tasks != nil && !BackgroundTasksDisabled() {
-		return runBashManaged(ctx, tc, in.Command, timeout, in.RunInBackground)
+	if tc != nil && !BackgroundTasksDisabled() &&
+		(tc.Tasks != nil || (in.RunInBackground && scope == "task" && tc.SharedTasks != nil)) {
+		return runBashManaged(ctx, tc, in.Command, timeout, in.RunInBackground, scope)
 	}
 	// Fallback: synchronous execution (unchanged legacy behavior).
 	return runBashSync(ctx, tc, in.Command, timeout)
@@ -110,18 +128,32 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 // runBashManaged runs the command through the task manager, supporting explicit
 // background launch; a foreground command that times out is killed with its
 // process tree and reported as an error.
-func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeout time.Duration, explicitBG bool) (Result, error) {
+func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeout time.Duration, explicitBG bool, scope string) (Result, error) {
 	spec := SpawnSpec{Command: command, Kind: KindBash, WorkingDir: tc.WorkingDir, Description: short(command), Env: tc.Env}
 
 	if explicitBG {
-		t, err := tc.Tasks.Spawn(spec)
+		mgr := tc.Tasks
+		if scope == "task" {
+			if tc.SharedTasks == nil {
+				return Errorf("Error: background_scope=\"task\" is not available in this session"), nil
+			}
+			mgr = tc.SharedTasks
+		}
+		if mgr == nil {
+			return Errorf("Error: background tasks are not available in this session"), nil
+		}
+		t, err := mgr.Spawn(spec)
 		if err != nil {
 			return Errorf("Error: failed to start background command: " + err.Error()), nil
 		}
-		tc.Tasks.Background(t.ID)
+		mgr.Background(t.ID)
+		scopeLabel := ""
+		if scope == "task" {
+			scopeLabel = " [scope=task]"
+		}
 		return Text(fmt.Sprintf(
-			"Running in background as %s. Output file: %s\nUse TaskOutput{task_id:%q} or Read to read its output; you are notified when it completes.",
-			t.ID, t.OutputPath, t.ID)), nil
+			"Running in background as %s%s. Output file: %s\nUse TaskOutput{task_id:%q} or Read to read its output; you are notified when it completes.",
+			t.ID, scopeLabel, t.OutputPath, t.ID)), nil
 	}
 
 	t, finished, output, err := tc.Tasks.RunForeground(ctx, spec, timeout)

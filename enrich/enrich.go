@@ -11,6 +11,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -250,6 +251,22 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	host := hostOf(rawURL)
 	if host == "" {
 		return
+	}
+	// 资产范围闸门：规则读取失败时按阻断处理，既不发包也不写入资产。
+	if e.as != nil {
+		blockRules, err := e.as.ListAssetInterceptRules()
+		if err != nil {
+			return
+		}
+		var domains, ips []string
+		if net.ParseIP(host) != nil {
+			ips = append(ips, host)
+		} else {
+			domains = append(domains, host)
+		}
+		if !db.EvaluateAssetGate(blockRules, nil, domains, ips, []string{rawURL}).Allowed {
+			return
+		}
 	}
 	req, err := http.NewRequest("GET", rawURL, nil)
 	if err != nil {

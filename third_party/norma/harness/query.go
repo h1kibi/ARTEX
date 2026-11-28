@@ -56,6 +56,14 @@ type QueryInput struct {
 	// tool turns so the model learns when background work finishes.
 	Tasks *tool.Manager
 
+	// DrainPending, when non-nil, drains host-queued user/system messages at each
+	// turn boundary (after tool_result, Result.Extra, and task notifications).
+	DrainPending func() []string
+	// SharedTasks, when non-nil, is an external task-scoped process manager passed
+	// into ToolContext.SharedTasks for background_scope="task" commands. Its
+	// lifecycle is owned by the host, never cleaned up by Session.Close.
+	SharedTasks *tool.Manager
+
 	// Todos, when non-nil, enables todo system-reminders: when the model hasn't
 	// used TodoWrite for TodoReminderTurnsSinceWrite turns (and it's been at least
 	// TodoReminderTurnsBetweenReminder turns since the last reminder), the current
@@ -179,6 +187,13 @@ type HookRunner interface {
 	Stop(ctx context.Context, messages []llm.Message) (prevent bool, blockingErrors []string, message string)
 }
 
+// TurnMessageDrainer is optionally implemented by a HookRunner to surface
+// host-queued steering or reminder messages at the turn boundary, right after
+// tool results and Result.Extra, without waiting for the next PreToolUse.
+type TurnMessageDrainer interface {
+	DrainTurnMessages(ctx context.Context) []string
+}
+
 // QueryDeps are injectable side-effect boundaries for testing (FR-01.6).
 type QueryDeps struct {
 	CallModel func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error]
@@ -282,10 +297,16 @@ func (l *loop) record(m llm.Message, u llm.Usage) {
 // manager and appends them to the conversation as a user message, so the model is
 // told when background work finishes. Returns true if any were injected.
 func (l *loop) injectTaskNotifications() bool {
-	if l.in.Tasks == nil {
+	if l.in.Tasks == nil && l.in.SharedTasks == nil {
 		return false
 	}
-	notes := l.in.Tasks.DrainNotifications()
+	var notes []tool.Notification
+	if l.in.Tasks != nil {
+		notes = append(notes, l.in.Tasks.DrainNotifications()...)
+	}
+	if l.in.SharedTasks != nil && l.in.SharedTasks != l.in.Tasks {
+		notes = append(notes, l.in.SharedTasks.DrainNotifications()...)
+	}
 	if len(notes) == 0 {
 		return false
 	}
@@ -300,6 +321,33 @@ func (l *loop) injectTaskNotifications() bool {
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
 	return true
+}
+
+// injectPendingMessages drains host-queued steering messages into the
+// conversation at a turn boundary. It returns true when at least one
+// non-blank message was injected.
+func (l *loop) injectPendingMessages() bool {
+	if l.ctx.Err() != nil {
+		return false
+	}
+	var pending []string
+	if l.in.DrainPending != nil {
+		pending = append(pending, l.in.DrainPending()...)
+	}
+	if d, ok := l.in.Hooks.(TurnMessageDrainer); ok {
+		pending = append(pending, d.DrainTurnMessages(l.ctx)...)
+	}
+	injected := false
+	for _, s := range pending {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		msg := llm.UserText(s)
+		l.messages = append(l.messages, msg)
+		l.record(msg, llm.Usage{})
+		injected = true
+	}
+	return injected
 }
 
 // recordNewBoundary persists a boundary that compaction just inserted (detected
@@ -504,10 +552,17 @@ func (l *loop) run() {
 				}
 			}
 			l.stopHookActive = false
-			// Surface any background-task completions before ending the turn; if any
-			// landed, take another turn so the model can react to them.
-			if l.injectTaskNotifications() {
+			// Surface any background-task completions and host-queued steering
+			// messages before ending the turn; take another turn when either
+			// landed so the model can react to them.
+			notified := l.injectTaskNotifications()
+			pending := l.injectPendingMessages()
+			if notified {
 				l.lastContinue = ContinueTaskNotification
+				continue
+			}
+			if pending {
+				l.lastContinue = ContinueNextTurn
 				continue
 			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
@@ -534,6 +589,11 @@ func (l *loop) run() {
 		// Surface any background-task completions that landed during this turn so
 		// the next model round sees them alongside the tool results.
 		l.injectTaskNotifications()
+		// Host-queued steering messages follow the task notifications, so the next
+		// model request reads tool_result → extra → steer.
+		if l.ctx.Err() == nil {
+			l.injectPendingMessages()
+		}
 		// Parent-ctx cancellation (pause / planner kill / shutdown) → real abort, no wrap-up.
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedTools, l.ctx.Err(), "")

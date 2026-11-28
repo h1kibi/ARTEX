@@ -39,6 +39,9 @@ type HTTPRequestConfig struct {
 	CookieDir string
 	// ArtifactDir receives full response bodies whose inline display is truncated.
 	ArtifactDir string
+	// OnResponse, when non-nil, is invoked after receiving a real HTTP service
+	// response so task-scoped callers can register newly discovered origins.
+	OnResponse func(finalURL *url.URL, statusCode int, headers http.Header, body []byte)
 }
 
 // HTTPConfigFor, when set by the host, supplies the runtime HTTP config for
@@ -185,6 +188,21 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseSize))
 	elapsed := time.Since(start).Milliseconds()
+
+	finalURL := target
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL
+	}
+	// 平台录制代理的出口拦截提示与代理无法连通上游时的网关报错都不代表目标服务
+	// 存活，不能据此登记资产。
+	syntheticBody := bytes.HasPrefix(body, []byte("【ARTEX 平台管控·非目标防御】"))
+	proxyGatewayError := cfg.Proxy != "" &&
+		(resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout) &&
+		resp.Header.Get("Server") == "" && resp.Header.Get("Date") == ""
+	if cfg.OnResponse != nil && !syntheticBody && !proxyGatewayError &&
+		resp.StatusCode >= 100 && resp.StatusCode < 600 {
+		cfg.OnResponse(finalURL, resp.StatusCode, resp.Header, body)
+	}
 
 	var saveErr error
 	if cookiePath != "" {

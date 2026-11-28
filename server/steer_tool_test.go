@@ -2,10 +2,18 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"iter"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/tool"
 )
 
 // steerFixture registers a live work for one intent so SteerWorkFrom accepts the
@@ -54,19 +62,82 @@ func TestDrainSteerForToolExemptsWriteBack(t *testing.T) {
 	_ = task
 }
 
-// A planner correction (not watchdog pressure) always wins, even on write-back
-// tools: it is a human/planner course change the worker must read before acting.
-func TestDrainSteerForToolPlannerStillBlocksWrites(t *testing.T) {
-	s, _, _, intent, cleanup := steerFixture(t)
-	defer cleanup()
-	if err := s.engine.SteerWorkFrom(intent.ID, "planner", "stop the brute force, pivot now"); err != nil {
-		t.Fatal(err)
+// Steer grading depends on both the message source and the tool about to run:
+// watchdog pressure defers past fast local file tools, pure write-back tools are
+// exempt for every source, and planner/mainagent course changes always block.
+func TestSteerGradingBySourceAndTool(t *testing.T) {
+	const sent = "stop the brute force, pivot now"
+	cases := []struct {
+		name        string
+		source      string
+		tool        string
+		wantBlocked bool
+	}{
+		{"watchdog defers Write", "watchdog", "Write", false},
+		{"watchdog defers Edit", "watchdog", "Edit", false},
+		{"watchdog defers Read", "watchdog", "Read", false},
+		{"watchdog defers LS", "watchdog", "LS", false},
+		{"watchdog blocks Bash", "watchdog", "Bash", true},
+		{"watchdog blocks http_request", "watchdog", "http_request", true},
+		{"planner blocks Write", "planner", "Write", true},
+		{"planner blocks Edit", "planner", "Edit", true},
+		{"planner blocks Read", "planner", "Read", true},
+		{"planner blocks LS", "planner", "LS", true},
+		{"planner blocks Bash", "planner", "Bash", true},
+		{"mainagent blocks Write", "mainagent", "Write", true},
+		{"mainagent blocks Edit", "mainagent", "Edit", true},
+		{"mainagent blocks Read", "mainagent", "Read", true},
+		{"mainagent blocks LS", "mainagent", "LS", true},
+		{"mainagent blocks Bash", "mainagent", "Bash", true},
+		{"planner defers record_fact", "planner", "record_fact", false},
+		{"planner defers insert_assets", "planner", "insert_assets", false},
+		{"planner defers report_finding", "planner", "report_finding", false},
+		{"planner defers TodoWrite", "planner", "TodoWrite", false},
+		{"mainagent defers record_fact", "mainagent", "record_fact", false},
+		{"mainagent defers insert_assets", "mainagent", "insert_assets", false},
+		{"mainagent defers report_finding", "mainagent", "report_finding", false},
+		{"mainagent defers TodoWrite", "mainagent", "TodoWrite", false},
 	}
-	msg, ok := s.engine.drainSteerForTool(intent.ID, "record_fact")
-	if !ok || msg.Source != "planner" {
-		t.Fatalf("planner correction did not block record_fact: %+v ok=%v", msg, ok)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, monitor, _, intent, cleanup := steerFixture(t)
+			defer cleanup()
+			if tc.source == "watchdog" {
+				monitor.SetPressureSent("run-steer")
+			}
+			if err := s.engine.SteerWorkFrom(intent.ID, tc.source, sent); err != nil {
+				t.Fatal(err)
+			}
+			msg, blocked := s.engine.drainSteerForTool(intent.ID, tc.tool)
+			if blocked {
+				if !tc.wantBlocked {
+					t.Fatalf("%s + %s was blocked, want pass-through", tc.source, tc.tool)
+				}
+				if msg.Source != tc.source || msg.Text != sent {
+					t.Fatalf("blocked message = %+v, want source=%s text=%q", msg, tc.source, sent)
+				}
+				if got := s.engine.drainSteerTurn(intent.ID); len(got) != 0 {
+					t.Fatalf("blocked message stayed queued: %v", got)
+				}
+				return
+			}
+			if tc.wantBlocked {
+				t.Fatalf("%s + %s passed through, want blocked", tc.source, tc.tool)
+			}
+			got := s.engine.drainSteerTurn(intent.ID)
+			want := steerPrefix(tc.source) + sent + steerTurnSuffix(tc.source)
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("turn drain = %v, want [%q]", got, want)
+			}
+			if again := s.engine.drainSteerTurn(intent.ID); len(again) != 0 {
+				t.Fatalf("turn drain delivered the message twice: %v", again)
+			}
+		})
 	}
 }
+
+// The host injects the turn-boundary drain through the harness interface.
+var _ harness.TurnMessageDrainer = steerHooks{}
 
 // If a high-value write-back already reset the run's cycle (PressureSent cleared),
 // the stale watchdog nag is dropped instead of nagging a run that complied.
@@ -377,4 +448,208 @@ func TestHumanInvolvedRouteHonorsExplicitStop(t *testing.T) {
 	if cards != 1 {
 		t.Fatalf("explicit stop produced %d decision cards, want exactly the answered one", cards)
 	}
+}
+
+// steerE2EModel records each request and replays preset turns.
+type steerE2EModel struct {
+	turns    [][]llm.StreamEvent
+	calls    int
+	requests [][]llm.Message
+}
+
+func (m *steerE2EModel) call(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	m.requests = append(m.requests, append([]llm.Message(nil), req.Messages...))
+	var evs []llm.StreamEvent
+	if m.calls < len(m.turns) {
+		evs = m.turns[m.calls]
+	}
+	m.calls++
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for _, ev := range evs {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+type steerE2ECall struct {
+	id    string
+	name  string
+	input string
+}
+
+func steerE2EToolTurn(calls ...steerE2ECall) []llm.StreamEvent {
+	var evs []llm.StreamEvent
+	for _, c := range calls {
+		evs = append(evs,
+			llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: c.id, ToolName: c.name},
+			llm.StreamEvent{Type: llm.SEToolInputJSON, Text: c.input},
+		)
+	}
+	return append(evs,
+		llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+		llm.StreamEvent{Type: llm.SEMessageStop},
+	)
+}
+
+func steerE2ETextTurn(text string) []llm.StreamEvent {
+	return []llm.StreamEvent{
+		{Type: llm.SETextDelta, Text: text},
+		{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+		{Type: llm.SEMessageStop},
+	}
+}
+
+func steerE2ETool(name string, ran *atomic.Bool, output string) tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name:   name,
+		Schema: map[string]any{"type": "object", "properties": map[string]any{}},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+			ran.Store(true)
+			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(output)}}, nil
+		},
+	})
+}
+
+// steerE2EHooks wires the real steerHooks to a real Engine queue holding one
+// watchdog pressure prompt, mirroring the worker execution path.
+func steerE2EHooks() (*Engine, steerHooks) {
+	const intentID = int64(1)
+	e := &Engine{steerBox: map[int64][]steerMessage{
+		intentID: {{Text: watchdogPressureText, Source: "watchdog"}},
+	}}
+	return e, steerHooks{
+		drain:     func(toolName string) (steerMessage, bool) { return e.drainSteerForTool(intentID, toolName) },
+		drainPeer: func() []steerMessage { return e.drainPeer(intentID, peerMaxBatch) },
+		drainTurn: func() []string { return e.drainSteerTurn(intentID) },
+		nudges:    &atomic.Int64{},
+		limit:     defaultEmptyTurnNudges,
+		label:     "steer-e2e",
+	}
+}
+
+func runSteerE2EQuery(t *testing.T, hooks harness.HookRunner, tools []tool.CoreTool, model *steerE2EModel) *harness.Terminal {
+	t.Helper()
+	in := harness.QueryInput{
+		Messages:       []llm.Message{llm.UserText("go")},
+		Tools:          tool.NewRegistry(tools...),
+		PermissionMode: permission.ModeBypass,
+		Hooks:          hooks,
+	}
+	var term *harness.Terminal
+	for ev, err := range harness.Query(context.Background(), in, harness.QueryDeps{CallModel: model.call}) {
+		if err != nil {
+			t.Fatalf("event err: %v", err)
+		}
+		if ev.Kind == harness.KindResult {
+			term = ev.Terminal
+		}
+	}
+	if term == nil {
+		t.Fatal("no terminal event")
+	}
+	return term
+}
+
+func steerE2EToolResult(t *testing.T, msgs []llm.Message, id string) (int, llm.ContentBlock) {
+	t.Helper()
+	for i, msg := range msgs {
+		for _, b := range msg.Content {
+			if b.Type == llm.BlockToolResult && b.ToolUseID == id {
+				return i, b
+			}
+		}
+	}
+	t.Fatalf("tool_result %s not found in %+v", id, msgs)
+	return -1, llm.ContentBlock{}
+}
+
+// TestSteerHooksHarnessEndToEnd drives the real harness loop with the real
+// steerHooks: a watchdog pressure prompt defers past Write, lets the write land,
+// and is injected right after the tool_result at the turn boundary.
+func TestSteerHooksHarnessEndToEnd(t *testing.T) {
+	t.Run("watchdog defers Write and injects at turn boundary", func(t *testing.T) {
+		_, hooks := steerE2EHooks()
+		var writeRan atomic.Bool
+		write := steerE2ETool("Write", &writeRan, "write-ok")
+		model := &steerE2EModel{turns: [][]llm.StreamEvent{
+			steerE2EToolTurn(steerE2ECall{id: "c1", name: "Write", input: `{}`}),
+			steerE2ETextTurn("done"),
+		}}
+		term := runSteerE2EQuery(t, hooks, []tool.CoreTool{write}, model)
+		if term.Reason != harness.ReasonCompleted {
+			t.Fatalf("terminal=%+v", term)
+		}
+		if !writeRan.Load() {
+			t.Fatal("Write was blocked instead of executing")
+		}
+		if len(model.requests) < 2 {
+			t.Fatalf("requests=%d, want a second turn carrying the reminder", len(model.requests))
+		}
+		second := model.requests[1]
+		idx, result := steerE2EToolResult(t, second, "c1")
+		if result.Content[0].Text != "write-ok" {
+			t.Fatalf("Write result = %q, want write-ok", result.Content[0].Text)
+		}
+		if idx+1 >= len(second) {
+			t.Fatalf("no reminder after the Write tool_result: %+v", second)
+		}
+		reminder := second[idx+1].Text()
+		if !strings.Contains(reminder, "【Watchdog 产出提示】") || !strings.Contains(reminder, "上一轮工具已执行完毕") {
+			t.Fatalf("turn-boundary reminder = %q", reminder)
+		}
+	})
+
+	t.Run("batch keeps Write and blocks Bash without a second injection", func(t *testing.T) {
+		_, hooks := steerE2EHooks()
+		var writeRan, bashRan atomic.Bool
+		write := steerE2ETool("Write", &writeRan, "write-ok")
+		bash := steerE2ETool("Bash", &bashRan, "bash-ran")
+		model := &steerE2EModel{turns: [][]llm.StreamEvent{
+			steerE2EToolTurn(
+				steerE2ECall{id: "c1", name: "Write", input: `{}`},
+				steerE2ECall{id: "c2", name: "Bash", input: `{}`},
+			),
+			steerE2ETextTurn("done"),
+		}}
+		term := runSteerE2EQuery(t, hooks, []tool.CoreTool{write, bash}, model)
+		if term.Reason != harness.ReasonCompleted {
+			t.Fatalf("terminal=%+v", term)
+		}
+		if !writeRan.Load() {
+			t.Fatal("Write was blocked in the same batch as a slow tool")
+		}
+		if bashRan.Load() {
+			t.Fatal("Bash ran despite the watchdog block")
+		}
+		second := model.requests[1]
+		if _, result := steerE2EToolResult(t, second, "c1"); result.Content[0].Text != "write-ok" {
+			t.Fatalf("Write result = %q, want write-ok", result.Content[0].Text)
+		}
+		_, blocked := steerE2EToolResult(t, second, "c2")
+		text := blocked.Content[0].Text
+		if !strings.Contains(text, "Blocked by hook: 【Watchdog 产出提示】") || !strings.Contains(text, "本次工具调用未执行") {
+			t.Fatalf("Bash result = %q", text)
+		}
+		var notices int
+		for _, msg := range second {
+			notices += strings.Count(msg.Text(), "【Watchdog 产出提示】")
+			for _, b := range msg.Content {
+				notices += strings.Count(b.Text, "【Watchdog 产出提示】")
+				for _, inner := range b.Content {
+					notices += strings.Count(inner.Text, "【Watchdog 产出提示】")
+				}
+			}
+			if strings.Contains(msg.Text(), "上一轮工具已执行完毕") {
+				t.Fatalf("duplicate turn-boundary reminder: %q", msg.Text())
+			}
+		}
+		if notices != 1 {
+			t.Fatalf("watchdog prompt appeared %d times, want once inside the blocked result", notices)
+		}
+	})
 }

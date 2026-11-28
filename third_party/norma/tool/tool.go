@@ -36,6 +36,10 @@ type ToolContext struct {
 	// Tasks is the background-task manager for this session; may be nil (background
 	// execution disabled). Tools use it to spawn, read, and stop background work.
 	Tasks *Manager
+	// SharedTasks is the optional host-owned manager for task-scoped background
+	// processes (Bash background_scope="task"). Nil when task-scoped background
+	// execution is unavailable.
+	SharedTasks *Manager
 	// Env holds extra "KEY=VALUE" entries injected into the environment of Bash
 	// subprocesses (both foreground and background). Applied on top of the parent
 	// process environment, so these override inherited values. Used e.g. to route

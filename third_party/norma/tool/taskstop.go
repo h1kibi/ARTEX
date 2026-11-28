@@ -29,14 +29,20 @@ func runTaskStop(_ context.Context, input json.RawMessage, tc *ToolContext) (Res
 		TaskID string `json:"task_id"`
 	}
 	_ = json.Unmarshal(input, &in)
-	if tc == nil || tc.Tasks == nil {
+	if tc == nil || (tc.Tasks == nil && tc.SharedTasks == nil) {
 		return Errorf("Error: background tasks are not enabled"), nil
 	}
 	if in.TaskID == "" {
-		n := tc.Tasks.KillAll()
+		n := 0
+		if tc.Tasks != nil {
+			n = tc.Tasks.KillAll()
+		}
 		return Text(fmt.Sprintf("Stopped %d running task(s).", n)), nil
 	}
-	if tc.Tasks.Kill(in.TaskID) {
+	if tc.Tasks != nil && tc.Tasks.Kill(in.TaskID) {
+		return Text(fmt.Sprintf("Stopped task %s.", in.TaskID)), nil
+	}
+	if tc.SharedTasks != nil && tc.SharedTasks != tc.Tasks && tc.SharedTasks.Kill(in.TaskID) {
 		return Text(fmt.Sprintf("Stopped task %s.", in.TaskID)), nil
 	}
 	return Errorf(fmt.Sprintf("Error: unknown task %q", in.TaskID)), nil

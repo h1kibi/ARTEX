@@ -418,3 +418,93 @@ func TestHTTPRequestReusesTransportConnections(t *testing.T) {
 		t.Fatalf("two sequential calls opened %d connections, want 1 reused", conns)
 	}
 }
+
+// A task-bound ToolSet registers the first real response of a new host:port as one
+// service asset; further paths on the same origin do not add a second row.
+func TestHTTPRequestAutoRegistersDiscoveredOrigin(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("http discovery", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><head><title>Discovered</title></head><body>ok</body></html>")
+	}))
+	defer srv.Close()
+	origin := strings.TrimSuffix(srv.URL, "/")
+	defer d.Exec(`DELETE FROM assets WHERE type='service' AND url=$1`, origin)
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	tool := ts.httpRequest()
+	for _, path := range []string{"/a", "/b"} {
+		res, callErr := tool.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"url":%q}`, origin+path)), nil)
+		if callErr != nil || res.IsError {
+			t.Fatalf("request %s failed: err=%v text=%s", path, callErr, res.Flatten())
+		}
+	}
+
+	var services int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type='service' AND url=$1`, origin).Scan(&services); err != nil {
+		t.Fatal(err)
+	}
+	if services != 1 {
+		t.Fatalf("same origin registered %d service assets, want 1", services)
+	}
+	var title string
+	if err := d.QueryRow(`SELECT COALESCE(page_title,'') FROM assets WHERE type='service' AND url=$1`, origin).Scan(&title); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Discovered" {
+		t.Fatalf("page title=%q want Discovered", title)
+	}
+	var ips int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type='ip' AND ip='127.0.0.1'`).Scan(&ips); err != nil {
+		t.Fatal(err)
+	}
+	if ips == 0 {
+		t.Fatal("URL IP literal did not create an ip asset")
+	}
+}
+
+// A target blocked by a task-level scope rule is never registered by the
+// auto-discovery hook, even though the raw request itself still runs.
+func TestHTTPRequestDoesNotRegisterBlockedOrigin(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("http blocked discovery", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	if _, err := d.Assets().CreateTaskInterceptRule(task.ID, "block", "exact_ip", "127.0.0.1", "test block", true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "blocked target still reachable")
+	}))
+	defer srv.Close()
+	origin := strings.TrimSuffix(srv.URL, "/")
+	defer d.Exec(`DELETE FROM assets WHERE type='service' AND url=$1`, origin)
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	res, callErr := ts.httpRequest().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"url":%q}`, origin+"/x")), nil)
+	if callErr != nil || res.IsError {
+		t.Fatalf("request failed: err=%v text=%s", callErr, res.Flatten())
+	}
+	var services int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type='service' AND url=$1`, origin).Scan(&services); err != nil {
+		t.Fatal(err)
+	}
+	if services != 0 {
+		t.Fatalf("blocked origin registered %d service assets, want 0", services)
+	}
+}

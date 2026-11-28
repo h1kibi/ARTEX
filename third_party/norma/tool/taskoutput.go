@@ -42,13 +42,13 @@ func runTaskOutput(ctx context.Context, input json.RawMessage, tc *ToolContext) 
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
-	if tc == nil || tc.Tasks == nil {
+	if tc == nil || (tc.Tasks == nil && tc.SharedTasks == nil) {
 		return Errorf("Error: background tasks are not enabled"), nil
 	}
 	if in.TaskID == "" {
 		return Errorf("Error: task_id is required"), nil
 	}
-	info, ok := tc.Tasks.Get(in.TaskID)
+	mgr, info, ok := resolveTaskManager(tc, in.TaskID)
 	if !ok {
 		return Errorf(fmt.Sprintf("Error: unknown task %q", in.TaskID)), nil
 	}
@@ -57,9 +57,9 @@ func runTaskOutput(ctx context.Context, input json.RawMessage, tc *ToolContext) 
 		if in.TimeoutMS > 0 {
 			timeout = time.Duration(in.TimeoutMS) * time.Millisecond
 		}
-		info, _ = tc.Tasks.Wait(ctx, in.TaskID, timeout)
+		info, _ = mgr.Wait(ctx, in.TaskID, timeout)
 	}
-	out, err := tc.Tasks.Output(in.TaskID, in.MaxBytes)
+	out, err := mgr.Output(in.TaskID, in.MaxBytes)
 	if err != nil {
 		return Errorf("Error: " + err.Error()), nil
 	}

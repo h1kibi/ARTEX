@@ -329,3 +329,69 @@ func TestTriageShortStructuredTokenIsEvidence(t *testing.T) {
 		t.Fatalf("empty structured value became an anchor: %#v", anchors)
 	}
 }
+
+// A Chinese step description that echoes command output inside inline backticks
+// must yield the bare echo as an anchor, so a real tool transcript matches.
+func TestTriageExtractsInlineBacktickEvidence(t *testing.T) {
+	const uid = "uid=0(root) gid=0(root) groups=0(root)"
+	evidence := "通过未授权管理通道执行 id 返回 `" + uid + "`"
+	anchors := ExtractEvidenceAnchors(evidence)
+	if !containsString(anchors, uid) {
+		t.Fatalf("inline backtick span missing from anchors: %#v", anchors)
+	}
+	matched, anchor := MatchEvidenceInOutputs("命令执行", "未授权管理通道可执行系统命令",
+		evidence, []string{"$ id\n" + uid + "\n"})
+	if !matched || anchor != uid {
+		t.Fatalf("inline backtick evidence not matched: matched=%v anchor=%q", matched, anchor)
+	}
+}
+
+// A balanced JSON object embedded in a Chinese sentence is extracted as a whole
+// fragment, including nested objects and a brace inside a string value.
+func TestTriageExtractsInlineBalancedJSONEvidence(t *testing.T) {
+	const cfg = `{"account":"svc_backup","secret_hash":"8f14e45fceea167a5a36dedd4bea2543","meta":{"env":"prod","note":"a } b"}}`
+	evidence := "读取配置接口返回：" + cfg + "，确认泄露"
+	anchors := ExtractEvidenceAnchors(evidence)
+	if !containsString(anchors, cfg) {
+		t.Fatalf("balanced JSON span missing from anchors: %#v", anchors)
+	}
+	matched, anchor := MatchEvidenceInOutputs("信息泄露", "配置接口泄露了备份账号口令哈希",
+		evidence, []string{"GET /api/config -> 200\n" + cfg})
+	if !matched || anchor != cfg {
+		t.Fatalf("inline JSON evidence not matched: matched=%v anchor=%q", matched, anchor)
+	}
+}
+
+// Inline spans that are command input, generic headers or too short never become
+// anchors, and a bare login form page still fails to corroborate a finding.
+func TestTriageRejectsLowSignalInlineSpans(t *testing.T) {
+	cases := []struct{ name, line, span string }{
+		{"command input", "执行命令 `curl -s http://10.0.0.8:8080/api/users` 获取结果", "curl -s http://10.0.0.8:8080/api/users"},
+		{"generic header", "返回头 `Content-Type: application/json; charset=utf-8`", "Content-Type: application/json; charset=utf-8"},
+		{"short fragment", "返回状态 `{\"ok\":true}`", `{"ok":true}`},
+	}
+	for _, tc := range cases {
+		anchors := ExtractEvidenceAnchors(tc.line)
+		if containsString(anchors, tc.span) {
+			t.Errorf("%s: low-signal span became an anchor: %#v", tc.name, anchors)
+		}
+		if matched, anchor := MatchEvidenceInOutputs("信息泄露", "接口返回了敏感数据", tc.line, []string{tc.span}); matched {
+			t.Errorf("%s: matched against low-signal output: %q", tc.name, anchor)
+		}
+	}
+
+	page := `<html><body><form action="/login" method="post"><input type="password" name="pwd"></form></body></html>`
+	if matched, anchor := MatchEvidenceInOutputs("越权访问", "未授权访问后台",
+		"管理页面返回 `"+page+"`", []string{page}); matched {
+		t.Fatalf("login form page matched: %q", anchor)
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}

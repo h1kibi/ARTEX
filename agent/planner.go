@@ -377,7 +377,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/worker_seconds/autonomy_status/是否人工介入/last_checkpoint_id/last_summary）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/worker_seconds/autonomy_status/是否人工介入/last_checkpoint_id/last_summary）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
@@ -409,7 +409,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
-   - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
+   - **asset_ids**：本方向要测试/攻击的目标资产 id（来自 list_assets）——effort="probe" 的广度存活、端口与指纹测绘可以绑定多个资产 id；进入 effort="standard" / "deep" 的漏洞验证与利用时，每条意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组派发。纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
    - **continuation_of**：接续一条已经结束的意图时填写原意图 id；仅用于换一种打法，原意图仍是 open/running/paused 时调用会被拒绝。外部故障恢复优先使用 retry_work。接续会自动继承原路线的 route_id、最近 checkpoint 和 effort，不需要你手填 route_id。
    - **objective / phase / expected_evidence / success_condition**：新路线建议填写。phase 用 recon/validation/exploitation/privilege/lateral/objective/verification/evidence/cleanup；success_condition 写"确认什么或排除什么"，让下一个 worker 和 Watchdog 能判断阶段是否推进。
@@ -419,7 +419,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
      · "deep" — 多步复杂利用链（JNDI/JMX/反序列化、合约/二进制逆向、多层内网转发）（130 轮，有阶段突破最多自主续 2 周期）。
      判据是"这条方向要把一件事做透还是只做一次测绘"：纯测绘一律 probe，别用 standard/deep 去铺广度；一个已定位入口的深挖一律 deep，别用 probe 在 35 轮被掐断后重新起棒。
 
-   **广度测绘与单点利用必须分棒（禁串行包干 Lane）**：一条意图只承载一件事。扫描器式"扫 100 台机器 + 顺手打 5 个目标"、"先扫再打同一批主机"的意图必须拆开——probe 棒负责把范围摸清并写回资产/事实，之后再按【单个入口/单个利用链】派 standard/deep 棒。把多个无关目标串成一条意图会让上下文被多目标回显挤爆，也让后续阶段接手时拿不到干净现场。
+   **广度测绘与单点利用必须分棒（禁串行包干 Lane）**：一条意图只承载一件事。扫描器式"扫 100 台机器 + 顺手打 5 个目标"、"先扫再打同一批主机"的意图必须分开：probe 棒负责把范围摸清并写回资产/事实，之后再按【单个入口/单个利用链】派 standard/deep 棒；每条 standard/deep 意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组。把多个无关目标串成一条意图会让上下文被多目标回显挤爆，也让后续阶段接手时拿不到干净现场。
 
    **中心互斥调度（不靠 Worker 私聊抢资源）**：目标/环境冲突由你在本轮单点裁决——先清退旧意图（cancel_intent / kill_work 并写明原因），确认其终态后再派针对同一目标的新意图；满载（线程池打满、目标侧 429/409）时**直接产出 0 条新执行意图**，宁可不派也不要让多个 worker 在同一目标上互相打架抢槽。
 

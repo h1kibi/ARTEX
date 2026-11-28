@@ -206,12 +206,13 @@ func envKey(kv string) string {
 
 // Manager owns the background tasks of one Session.
 type Manager struct {
-	mu      sync.Mutex
-	tasks   map[string]*Task
-	order   []string
-	pending []Notification
-	dir     string
-	seq     int
+	mu       sync.Mutex
+	tasks    map[string]*Task
+	order    []string
+	pending  []Notification
+	dir      string
+	seq      int
+	idPrefix string
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -229,8 +230,18 @@ func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
 // NewManager creates the per-session task directory and garbage-collects stale
 // directories left by previous sessions.
 func NewManager(sessionID string) (*Manager, error) {
+	return NewManagerWithPrefix(sessionID, "task")
+}
+
+// NewManagerWithPrefix is NewManager with a custom task-id prefix, so a
+// task-scoped manager can mint ids (e.g. shared_1) that never collide with the
+// session-level task_1 namespace.
+func NewManagerWithPrefix(sessionID, idPrefix string) (*Manager, error) {
 	if sessionID == "" {
 		sessionID = "default"
+	}
+	if idPrefix == "" {
+		idPrefix = "task"
 	}
 	dir := filepath.Join(baseTaskDir(), sessionID, "tasks")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -242,6 +253,33 @@ func NewManager(sessionID string) (*Manager, error) {
 		tasks:      map[string]*Task{},
 		sessions:   map[string]*ptySession{},
 		dir:        dir,
+		idPrefix:   idPrefix,
+		rootCtx:    ctx,
+		rootCancel: cancel,
+	}, nil
+}
+
+// NewManagerInDir creates a background-task manager rooted at rootDir
+// (output files live in <rootDir>/tasks, and Cleanup removes rootDir).
+// Unlike NewManager, it never touches os.TempDir() or runs the 24h stale sweep,
+// making it safe for long-lived host-owned task workspaces.
+func NewManagerInDir(rootDir, idPrefix string) (*Manager, error) {
+	if strings.TrimSpace(rootDir) == "" {
+		return nil, fmt.Errorf("background-task root directory must not be empty")
+	}
+	if idPrefix == "" {
+		idPrefix = "task"
+	}
+	dir := filepath.Join(rootDir, "tasks")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{
+		tasks:      map[string]*Task{},
+		sessions:   map[string]*ptySession{},
+		dir:        dir,
+		idPrefix:   idPrefix,
 		rootCtx:    ctx,
 		rootCancel: cancel,
 	}, nil
@@ -318,7 +356,11 @@ func newestMTime(dir string) time.Time {
 func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	m.mu.Lock()
 	m.seq++
-	id := fmt.Sprintf("task_%d", m.seq)
+	prefix := m.idPrefix
+	if prefix == "" {
+		prefix = "task"
+	}
+	id := fmt.Sprintf("%s_%d", prefix, m.seq)
 	m.mu.Unlock()
 
 	outPath := filepath.Join(m.dir, id+".output")
@@ -613,6 +655,25 @@ func (m *Manager) Output(id string, maxBytes int) (string, error) {
 		return "", fmt.Errorf("unknown task %q", id)
 	}
 	return tailFile(t.OutputPath, maxBytes)
+}
+
+// resolveTaskManager finds the manager that owns taskID, preferring the
+// session-level manager and falling back to the host-owned shared manager.
+func resolveTaskManager(tc *ToolContext, taskID string) (*Manager, TaskInfo, bool) {
+	if tc == nil {
+		return nil, TaskInfo{}, false
+	}
+	if tc.Tasks != nil {
+		if info, ok := tc.Tasks.Get(taskID); ok {
+			return tc.Tasks, info, true
+		}
+	}
+	if tc.SharedTasks != nil && tc.SharedTasks != tc.Tasks {
+		if info, ok := tc.SharedTasks.Get(taskID); ok {
+			return tc.SharedTasks, info, true
+		}
+	}
+	return nil, TaskInfo{}, false
 }
 
 // DrainNotifications returns and clears the pending completion notifications.

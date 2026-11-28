@@ -108,6 +108,7 @@ description: 收集网站API接口时调用该skill。
 | 约束 | 说明 |
 |---|---|
 | 大文件 | >100KB 的 `index-*.js` **禁止** Read/grep 进上下文；用 OUTDIR 脚本批处理 |
+| APK / 客户端逆向 | 使用 jadx 做静态分析时默认加 `--no-res`（或按目标包名定向反编译），避免全量解码资源与图片引发超时 |
 | grep 输出 | 必须 `\| head -20` 或 `-m 5`；对话只保留 path 摘要，勿贴 bundle 片段 |
 | 校验 | 用 `wc -l`、`ls \| wc -l`；勿 Read 整目录 |
 | regex 初探 | 可选、≤1 次、仅 ≤50KB 小 chunk 或 HTML；正式静态以 harvest 为准 |
@@ -175,7 +176,7 @@ ls OUTDIR/js | wc -l
 
 ### Phase 1b — 参数逆向
 
-path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [工具与输出约束](#工具与输出约束)。
+path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [工具与输出约束](#工具与输出约束)。若参数或签名逻辑位于 Android APK 客户端，`jadx` 反编译默认携带 `--no-res` 跳过资源解码，直接定位业务包名下的请求组装与签名类。
 
 **完成标准**：重要接口能答——字段名、传输位置、类型推断、是否必填、样本值、置信度。
 
