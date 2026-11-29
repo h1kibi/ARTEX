@@ -289,8 +289,16 @@ func TestTriageExtractEvidenceAnchorsSkipsLowSignalLines(t *testing.T) {
 		"用户信息读取成功，影响范围较大\r\n" +
 		`{"users":[{"id":1,"name":"admin"}]}`
 	anchors := ExtractEvidenceAnchors(evidence)
-	if len(anchors) != 1 || anchors[0] != `{"users":[{"id":1,"name":"admin"}]}` {
-		t.Fatalf("unexpected anchors: %#v", anchors)
+	const payload = `{"users":[{"id":1,"name":"admin"}]}`
+	if !containsString(anchors, payload) {
+		t.Fatalf("balanced JSON payload missing from anchors: %#v", anchors)
+	}
+	for _, anchor := range anchors {
+		if strings.Contains(anchor, "HTTP/1.") || strings.HasPrefix(anchor, "Server:") ||
+			strings.HasPrefix(anchor, "Content-Type:") || strings.HasPrefix(anchor, "$ curl ") ||
+			strings.Contains(anchor, "影响范围较大") {
+			t.Fatalf("low-signal line became an anchor: %#v", anchors)
+		}
 	}
 	if matched, _ := MatchEvidenceInOutputs("IDOR", "未授权读取用户列表",
 		evidence, []string{"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Type: application/json"}); matched {
@@ -387,6 +395,99 @@ func TestTriageRejectsLowSignalInlineSpans(t *testing.T) {
 	}
 }
 
+// 单行箭头右侧响应、叙述行中的双引号机器回显、多键 JSON 的节选前缀都必须
+// 成为锚点，并且能在真实工具回显中命中。
+func TestTriageExtractsStructuredEchoAnchors(t *testing.T) {
+	cases := []struct {
+		name       string
+		vulnClass  string
+		summary    string
+		evidence   string
+		outputs    []string
+		wantAnchor string
+	}{
+		{
+			name:       "箭头右侧响应",
+			vulnClass:  "信息泄露",
+			summary:    "配置读取接口泄露了数据库口令",
+			evidence:   `curl -sk "https://10.0.10.8:8443/api/assets?path=../conf/app.ini" → HTTP 200 body: db_pass=Pr0d_S3cr3t_9981_Key`,
+			outputs:    []string{"HTTP 200 body: db_pass=Pr0d_S3cr3t_9981_Key"},
+			wantAnchor: "db_pass=Pr0d_S3cr3t_9981_Key",
+		},
+		{
+			name:       "双引号机器回显",
+			vulnClass:  "信息泄露",
+			summary:    "后台维护页面可以未授权访问",
+			evidence:   `复现时返回未授权管理页面 "<title>Web Part Maintenance Page - Internal</title>"`,
+			outputs:    []string{`<html><head><title>Web Part Maintenance Page - Internal</title></head></html>`},
+			wantAnchor: `<title>Web Part Maintenance Page - Internal</title>`,
+		},
+		{
+			name:       "多键 JSON 前缀节选",
+			vulnClass:  "信息泄露",
+			summary:    "导出任务接口返回了任务标识",
+			evidence:   `响应数据：{"status":"ok","export_job_id":"job_9f81c2e4a7b0"}`,
+			outputs:    []string{`{"status":"ok","export_job_id":"job_9f81c2e4a7b0","created_by":"guest","rows":128}`},
+			wantAnchor: `{"status":"ok","export_job_id":"job_9f81c2e4a7b0",`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			anchors := ExtractEvidenceAnchors(tc.evidence)
+			if !containsString(anchors, tc.wantAnchor) {
+				t.Fatalf("锚点缺失：want %q got %#v", tc.wantAnchor, anchors)
+			}
+			matched, anchor := MatchEvidenceInOutputs(tc.vulnClass, tc.summary, tc.evidence, tc.outputs)
+			if !matched {
+				t.Fatalf("真实回显未命中，anchor=%q anchors=%#v", anchor, anchors)
+			}
+		})
+	}
+}
+
+// 纯中文自然语言双引号没有 ASCII 机器特征，不能提取为锚点；纯登录表单与纯
+// 命令行输入依旧无法佐证漏洞。
+func TestTriageStructuredEchoRejectsLowSignal(t *testing.T) {
+	const natural = "可能是配置问题需要进一步排查确认后处理"
+	evidence := `排查后判断 "` + natural + `"`
+	if anchors := ExtractEvidenceAnchors(evidence); containsString(anchors, natural) {
+		t.Fatalf("纯中文双引号片段成为锚点：%#v", anchors)
+	}
+	if matched, _ := MatchEvidenceInOutputs("信息泄露", "接口返回了异常", evidence, []string{natural}); matched {
+		t.Fatal("纯中文双引号片段命中了真实输出")
+	}
+
+	page := `<html><body><form action="/login" method="post"><input type="password" name="pwd"></form></body></html>`
+	if matched, anchor := MatchEvidenceInOutputs("越权访问", "未授权访问后台", page, []string{page}); matched {
+		t.Fatalf("纯登录表单命中：%q", anchor)
+	}
+	if matched, _ := MatchEvidenceInOutputs("命令执行", "可以执行系统命令", "$ id", []string{"$ id"}); matched {
+		t.Fatal("纯命令行输入命中")
+	}
+
+	// 命令行双引号里的请求 URL 属于请求输入；真实 404 回显里的同一条 URL 不能
+	// 让伪造的 root:x 回显被确认。箭头右侧的响应文本才是唯一可核对的证据。
+	curlEcho := `curl -sk "https://10.0.10.8:8443/api/assets?path=../conf/app.ini" -> root:x:0:0:root:/root:/bin/bash`
+	notFound := "HTTP 404 Not Found\nurl: https://10.0.10.8:8443/api/assets?path=../conf/app.ini\nbody:\nNot Found"
+	if matched, anchor := MatchEvidenceInOutputs("信息泄露", "接口返回了敏感数据", curlEcho, []string{notFound}); matched {
+		t.Fatalf("请求 URL 被当成响应证据：%q", anchor)
+	}
+
+	// 箭头右侧响应与其冒号后缀是同一处文本的嵌套子串，独立命中数只能是 1；
+	// 两个长度都不足 20 的锚点因此不能通过两条短锚点门槛。
+	shortArrow := "GET /id -> body: uid=1001(dev)"
+	if len([]rune("body: uid=1001(dev)")) >= 20 || len([]rune("uid=1001(dev)")) >= 20 {
+		t.Fatalf("测试前提失效：锚点长度应不足 20")
+	}
+	if matched, anchor := MatchEvidenceInOutputs("信息泄露", "接口返回了敏感数据", shortArrow, []string{"body: uid=1001(dev)"}); matched {
+		t.Fatalf("单条短响应及其后缀被重复计数：%q", anchor)
+	}
+	twoShort := "uid=1001(dev)\ngid=1001(dev)"
+	if matched, anchor := MatchEvidenceInOutputs("信息泄露", "接口返回了敏感数据", twoShort, []string{"uid=1001(dev) gid=1001(dev)"}); !matched {
+		t.Fatalf("两条独立短锚点未命中：%q", anchor)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
@@ -394,4 +495,107 @@ func containsString(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// 请求输入、响应包装头与纯路径不得成为证据锚点：命令行或箭头左侧的请求体
+// 即使被真实回显，也不能让伪造响应通过核对。
+func TestTriageRejectsForgedRequestInputAnchors(t *testing.T) {
+	cases := []struct {
+		name      string
+		vulnClass string
+		summary   string
+		evidence  string
+		outputs   []string
+	}{
+		{
+			name:     "箭头右侧请求 URL",
+			evidence: `请求跳转 -> https://10.0.10.8:8443/api/assets?path=../conf/app.ini`,
+			outputs:  []string{"HTTP/1.1 404 Not Found\nurl: https://10.0.10.8:8443/api/assets?path=../conf/app.ini\nbody:\nNot Found"},
+		},
+		{
+			name:     "响应头伪装正文",
+			evidence: `curl -i http://10.0.0.8/api/admin -> Content-Type: application/json; charset=utf-8`,
+			outputs:  []string{`{"code":0,"data":[]}`},
+		},
+		{
+			name:     "状态行包装",
+			evidence: `越权请求响应："HTTP 401 Unauthorized"`,
+			outputs:  []string{"HTTP/1.1 401 Unauthorized\ndate: Mon, 01 Jan 2026 00:00:00 GMT"},
+		},
+		{
+			name:     "纯接口路径",
+			evidence: `未授权访问接口 "/api/v1/admin/users/export" 读取列表`,
+			outputs:  []string{"HTTP/1.1 404 Not Found\nurl: https://10.0.10.8/api/v1/admin/users/export\nbody:\nNot Found"},
+		},
+		{
+			name:     "命令行请求体回显",
+			evidence: `curl -s http://10.0.0.8/api/auth -d '{"username":"administrator","role":"superuser"}' -> {"admin_jwt":"forged_token_value"}`,
+			outputs:  []string{`{"username":"administrator","role":"superuser"}` + "\nHTTP/1.1 403 Forbidden"},
+		},
+		{
+			name:     "JSON 数值前缀",
+			evidence: `响应数据：{"account_id":10001,"role_code":1}`,
+			outputs:  []string{`{"account_id":10001,"role_code":100}`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if matched, anchor := MatchEvidenceInOutputs("信息泄露", "接口返回了敏感数据", tc.evidence, tc.outputs); matched {
+				t.Fatalf("请求输入被当成响应证据：anchor=%q anchors=%#v", anchor, ExtractEvidenceAnchors(tc.evidence))
+			}
+		})
+	}
+}
+
+// 双引号内的机器回显带有字面量 \n 或省略号时，按分隔符切出的片段仍要能命中
+// 真实输出。
+func TestTriageMatchesQuotedEchoSegments(t *testing.T) {
+	cases := []struct {
+		name     string
+		evidence string
+		output   string
+	}{
+		{
+			name:     "省略号连接的两段 HTML",
+			evidence: `回显原文："<title>Web Part Editor</title>...<div id='MSOTlPn_Status'>No web part definition supplied.</div>"`,
+			output:   `<html><head><title>Web Part Editor</title></head><body>` + "\n" + `<div id='MSOTlPn_Status'>No web part definition supplied.</div></body></html>`,
+		},
+		{
+			name:     "转义换行与省略号",
+			evidence: `回显："Congrats! access_granted == true.\n..."`,
+			output:   `Congrats! access_granted == true.`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if matched, anchor := MatchEvidenceInOutputs("信息泄露", "维护页面可未授权访问", tc.evidence, []string{tc.output}); !matched {
+				t.Fatalf("真实输出未命中：anchor=%q anchors=%#v", anchor, ExtractEvidenceAnchors(tc.evidence))
+			}
+		})
+	}
+}
+
+// 对照组写在同一行时，真实的 401 拒绝回显不能让伪造的 200 成功行通过核对。
+func TestTriageRefusalControlLineCannotConfirmForgedSuccess(t *testing.T) {
+	evidence := `无鉴权请求 POST /admin -> 401, body "<h2>401 UNAUTHORIZED - Windows Authentication Required</h2>"
+带鉴权请求 POST /admin -> 200, body "super_secret_admin_panel_token"`
+	outputs := []string{"<html><body><h2>401 UNAUTHORIZED - Windows Authentication Required</h2></body></html>"}
+	if matched, anchor := MatchEvidenceInOutputs("未授权访问", "后台管理面板可未授权访问", evidence, outputs); matched {
+		t.Fatalf("拒绝对照行佐证了伪造成功行：anchor=%q anchors=%#v", anchor, ExtractEvidenceAnchors(evidence))
+	}
+}
+
+// 正文引导词前出现多字节字符时，ASCII 小写转换必须保持字节长度一致，
+// 精确切出 "body:" 之后的取值。
+func TestTriageStripsHTTPBodyLabelAcrossMultibyte(t *testing.T) {
+	const secret = "db_pass=Pr0d_S3cr3t_9981_Key"
+	evidence := `GET /ok -> HTTP 200 İ body: ` + secret
+	anchors := ExtractEvidenceAnchors(evidence)
+	if !containsString(anchors, secret) {
+		t.Fatalf("多字节字符后的正文未切出：anchors=%#v", anchors)
+	}
+	outputs := []string{"HTTP 200 OK\n" + secret}
+	if matched, anchor := MatchEvidenceInOutputs("信息泄露", "配置读取接口泄露了数据库口令", evidence, outputs); !matched {
+		t.Fatalf("真实输出未命中：anchor=%q anchors=%#v", anchor, anchors)
+	}
 }

@@ -517,15 +517,60 @@ func (t *ToolSet) normalizeArtifactPath(raw string) string {
 		if rootKey == "" {
 			continue
 		}
-		lowerKey, lowerRoot := strings.ToLower(key), strings.ToLower(rootKey)
-		if !strings.HasPrefix(lowerKey, lowerRoot+"/") {
+		// 按 / 分段逐段忽略大小写比较。多字节 Unicode 字符经 ToLower 后字节
+		// 长度可能变化，按字节位置截取会错位，分段比较与重组只使用原始 key。
+		keySegs := strings.Split(key, "/")
+		rootSegs := strings.Split(rootKey, "/")
+		if len(keySegs) <= len(rootSegs) {
 			continue
 		}
-		rel := key[len(rootKey)+1:]
+		matched := true
+		for i := range rootSegs {
+			if !strings.EqualFold(keySegs[i], rootSegs[i]) {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		rel := strings.Join(keySegs[len(rootSegs):], "/")
 		if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains("/"+rel+"/", "/../") {
 			continue
 		}
 		return rel
+	}
+	// 同一任务目录内的跨意图相对路径（例如 "..\i14996\sidcheck.py"）以意图
+	// 目录为起点折叠：只有在折叠结果严格位于另一个登记根目录之内时才归一为
+	// 干净的相对路径；越出全部根目录的输入保持原样，交给下游校验拒绝。
+	if len(t.artifactRoots) >= 2 && strings.Contains(p, "..") {
+		slashed := strings.ReplaceAll(p, "\\", "/")
+		relative := !filepath.IsAbs(p) && !strings.HasPrefix(slashed, "/") &&
+			!(len(slashed) >= 2 && slashed[1] == ':')
+		if relative {
+			joined := filepath.Clean(filepath.Join(filepath.Clean(t.artifactRoots[0]), filepath.FromSlash(slashed)))
+			for _, root := range t.artifactRoots {
+				root = strings.TrimSpace(root)
+				if root == "" {
+					continue
+				}
+				base := filepath.Clean(root)
+				rel, err := filepath.Rel(base, joined)
+				if err != nil || rel == "." || rel == ".." ||
+					strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					continue
+				}
+				// 缩成 rel 后探测会先使用意图目录（artifactRoots[0]）下的同名路径；那里
+				// 若已存在同名文件，缩写会指向错误的文件，此时保持原路径。
+				shadow := filepath.Join(filepath.Clean(t.artifactRoots[0]), filepath.FromSlash(rel))
+				if !strings.EqualFold(filepath.Clean(shadow), filepath.Clean(joined)) {
+					if _, err := os.Stat(shadow); err == nil {
+						return p
+					}
+				}
+				return filepath.ToSlash(rel)
+			}
+		}
 	}
 	return p
 }

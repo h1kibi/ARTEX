@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +15,9 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/oast"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 // The background triager promotes a `verifying` finding only when its evidence is
@@ -669,5 +674,330 @@ func TestJudgeBindingsKeepsInconclusiveAsVerifying(t *testing.T) {
 	// A supporting 200 alone must not confirm either.
 	if confirmed, refuted, _ := s.judgeBindings(ctx, []db.FindingTrafficBinding{binding("supporting", 200)}); confirmed || refuted {
 		t.Fatalf("supporting alone settled the finding: confirmed=%v refuted=%v", confirmed, refuted)
+	}
+}
+
+// UTF-16LE 编码的响应日志带 BOM 时必须在核验前解码,否则每个字符之间的 \x00
+// 会让证据锚点在真实产物里匹配失败。
+func TestCorroborateDecodesUTF16LEArtifact(t *testing.T) {
+	s, initial, taskID := findingFixture(t, "utf16 artifact")
+	const evidenceLine = `[create] 200 {"ok":true,"order_id":1,"status":"paid"}`
+	if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+		initial.FindingID, "开放重定向", "创建订单接口返回了已支付订单", evidenceLine); err != nil {
+		t.Fatal(err)
+	}
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "verify redirect log"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+		intentID, initial.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	intentDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "i"+strconv.FormatInt(intentID, 10))
+	if err := os.MkdirAll(intentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder(), []byte(evidenceLine))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(intentDir, "run1.log"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, []string{"artifact:run1.log"})
+	if !ok {
+		t.Fatal("UTF-16LE artifact did not corroborate the finding")
+	}
+	if _, err := s.m.pg.SetFindingTriageState(initial.FindingID, agent.TriageVerifying); err != nil {
+		t.Fatal(err)
+	}
+	s.wireFindingEvidenceVerification()
+	prev := agent.FindingEvidenceHook
+	t.Cleanup(func() { agent.FindingEvidenceHook = prev })
+	agent.FindingEvidenceHook(taskID, expID, initial.FindingID, []string{"artifact:run1.log"})
+	if st := findingTriageStateOf(t, s, initial.FindingID); st != agent.TriageConfirmed {
+		t.Fatalf("UTF-16LE artifact did not promote the finding: %q", st)
+	}
+}
+
+// readFileHead must decode every BOM form, and a byte limit that lands between
+// two UTF-16 bytes must not throw away the whole prefix.
+func TestReadFileHeadDecodesBOMAndOddUTF16Truncation(t *testing.T) {
+	const content = "ANCHOR:first-line"
+	encode := func(enc encoding.Encoding) []byte {
+		raw, _, err := transform.Bytes(enc.NewEncoder(), []byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"utf16le", encode(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM))},
+		{"utf16be", encode(unicode.UTF16(unicode.BigEndian, unicode.UseBOM))},
+		{"utf8bom", append([]byte{0xEF, 0xBB, 0xBF}, []byte(content)...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bom.log")
+			if err := os.WriteFile(path, tc.raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got := readFileHead(path, 1<<20)
+			if !strings.Contains(got, content) {
+				t.Fatalf("decoded %q does not contain %q", got, content)
+			}
+			if strings.ContainsRune(got, '\uFEFF') {
+				t.Fatalf("decoded output still carries the BOM: %q", got)
+			}
+		})
+	}
+
+	// Odd limit: the final UTF-16 code unit is cut in half. Everything before it
+	// must still decode instead of falling back to raw bytes with NULs.
+	raw := encode(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM))
+	path := filepath.Join(t.TempDir(), "odd.log")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := readFileHead(path, int64(len(raw)-1))
+	if want := content[:len(content)-1]; got != want {
+		t.Fatalf("odd-byte UTF-16 truncation decoded %q, want %q", got, want)
+	}
+}
+
+// A 404/403 http_request body is an error page, not evidence. Neither the inline
+// detail nor the response artifact may promote the finding.
+func TestCorroborateIgnoresNonSuccessHTTPRequest(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		text   string
+	}{
+		{http.StatusNotFound, "Not Found"},
+		{http.StatusForbidden, "Forbidden"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			s, initial, taskID := findingFixture(t, "http "+tc.text+" body")
+			const evidenceLine = `{"ok":true,"order_id":424242,"status":"paid"}`
+			if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+				initial.FindingID, "越权读取订单", "订单接口返回了他人订单", evidenceLine); err != nil {
+				t.Fatal(err)
+			}
+			var expID int64
+			if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+				t.Fatal(err)
+			}
+			store := s.m.pg.Exploration(expID)
+			intentID, err := store.AddIntent(map[string]any{"summary": "probe order endpoint"}, 5, nil, "planner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+				intentID, initial.NodeID); err != nil {
+				t.Fatal(err)
+			}
+			intentDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "i"+strconv.FormatInt(intentID, 10))
+			if err := os.MkdirAll(intentDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Only the error-page artifact carries the cited bytes.
+			if err := os.WriteFile(filepath.Join(intentDir, "http-123456.body"), []byte(evidenceLine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			statusLine := "HTTP " + strconv.Itoa(tc.status) + " " + tc.text
+			if _, err := store.AppendActivity(db.Activity{
+				NodeID: &intentID, Worker: "worker", Kind: "tool_result", Tool: "http_request",
+				Summary: statusLine,
+				Detail:  statusLine + "\nurl: http://target.test/order/424242\nelapsed_ms: 12\nresponse_headers:\nContent-Type: text/html\nbody:\n<html>not found</html>\n[body truncated: showing 20 of 20 characters]\nartifact_path: http-123456.body",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil); ok {
+				t.Fatalf("%d error body corroborated the finding", tc.status)
+			}
+			if _, err := s.m.pg.SetFindingTriageState(initial.FindingID, agent.TriageVerifying); err != nil {
+				t.Fatal(err)
+			}
+			s.wireFindingEvidenceVerification()
+			prev := agent.FindingEvidenceHook
+			t.Cleanup(func() { agent.FindingEvidenceHook = prev })
+			agent.FindingEvidenceHook(taskID, expID, initial.FindingID, nil)
+			if st := findingTriageStateOf(t, s, initial.FindingID); st != agent.TriageVerifying {
+				t.Fatalf("%d error body promoted the finding: %q", tc.status, st)
+			}
+		})
+	}
+}
+
+// The positive counterpart: the same cited bytes inside a 200 response body are
+// evidence, and only the body section is used (not url:/header metadata).
+func TestCorroborateReadsSuccessfulHTTPRequestBody(t *testing.T) {
+	s, initial, taskID := findingFixture(t, "http 200 body")
+	const evidenceLine = `{"ok":true,"order_id":515151,"status":"paid"}`
+	if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+		initial.FindingID, "越权读取订单", "订单接口返回了他人订单", evidenceLine); err != nil {
+		t.Fatal(err)
+	}
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "probe order endpoint"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+		intentID, initial.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendActivity(db.Activity{
+		NodeID: &intentID, Worker: "worker", Kind: "tool_result", Tool: "http_request",
+		Summary: "HTTP 200 OK",
+		Detail:  "HTTP 200 OK\nurl: http://target.test/order/515151\nelapsed_ms: 8\nresponse_headers:\nContent-Type: application/json\nbody:\n" + evidenceLine,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil); !ok {
+		t.Fatal("successful HTTP response body was not corroborated")
+	}
+}
+
+// A forged persisted-output path must not reach another task's directory.
+func TestCorroborateRejectsCrossTaskSpillPath(t *testing.T) {
+	s, initial, taskID := findingFixture(t, "cross task spill")
+	const evidenceLine = `{"user":"alice","password_hash":"5f4dcc3b5aa765d61d8327deb882cf99"}`
+	if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+		initial.FindingID, "Presto SQL 注入", "查询回显了其他用户口令哈希", evidenceLine); err != nil {
+		t.Fatal(err)
+	}
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "probe presto"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+		intentID, initial.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(s.m.dir, "tasks", "99999")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spill := filepath.Join(otherDir, "leaked.txt")
+	if err := os.WriteFile(spill, []byte(evidenceLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendActivity(db.Activity{
+		NodeID: &intentID, Worker: "worker", Kind: "tool_result", Tool: "Read",
+		Summary: "Full output saved to  " + spill + " </persisted-output>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil); ok {
+		t.Fatal("another task's spill file corroborated the finding")
+	}
+}
+
+// 没有显式 artifact: 引用时,核验必须自动读取本意图目录里最新的 http-*.body
+// 响应产物。测试保持 activity 表没有该正文,命中只能来自自动扫描。
+func TestCorroborateScansIntentHTTPBodies(t *testing.T) {
+	s, initial, taskID := findingFixture(t, "http body scan")
+	const evidenceLine = `{"ok":true,"order_id":1,"status":"paid"}`
+	if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+		initial.FindingID, "开放重定向", "创建订单接口返回了已支付订单", evidenceLine); err != nil {
+		t.Fatal(err)
+	}
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "probe order endpoint"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+		intentID, initial.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	intentDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "i"+strconv.FormatInt(intentID, 10))
+	if err := os.MkdirAll(intentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(intentDir, "http-1795888500626677800.body"), []byte(evidenceLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil)
+	if !ok {
+		t.Fatal("http-*.body in the intent directory was not scanned")
+	}
+}
+
+// 状态码编码进文件名后,即使 activity 表没有任何记录(运行超过 100 步或输出被
+// 截断),403 错误页产物也不能在自动扫描或显式 artifact 引用下佐证发现。
+func TestCorroborateRejectsStatusTaggedHTTPBodyWithoutActivity(t *testing.T) {
+	s, initial, taskID := findingFixture(t, "http status tagged body")
+	const evidenceLine = `{"ok":true,"order_id":7,"status":"paid"}`
+	if _, err := s.m.pg.Exec(`UPDATE findings SET vulnclass=$2, summary=$3, evidence=$4 WHERE id=$1`,
+		initial.FindingID, "越权读取订单", "订单接口返回了他人订单", evidenceLine); err != nil {
+		t.Fatal(err)
+	}
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1`, initial.NodeID).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "probe order endpoint"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET payload = payload || jsonb_build_object('intent_id',$1::bigint) WHERE id=$2`,
+		intentID, initial.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	intentDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "i"+strconv.FormatInt(intentID, 10))
+	if err := os.MkdirAll(intentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const forbidden = "http-1795888500999999999-403.body"
+	if err := os.WriteFile(filepath.Join(intentDir, forbidden), []byte(evidenceLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil); ok {
+		t.Fatal("403 artifact without activity record corroborated the finding in auto scan")
+	}
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, []string{"artifact:" + forbidden}); ok {
+		t.Fatal("explicitly referenced 403 artifact corroborated the finding")
+	}
+
+	success := "http-1795888500999999999-200.body"
+	if err := os.Remove(filepath.Join(intentDir, forbidden)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(intentDir, success), []byte(evidenceLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, nil); !ok {
+		t.Fatal("200 artifact without activity record was not corroborated in auto scan")
+	}
+	if ok, _ := s.corroborateFromToolOutputs(context.Background(), taskID, expID, initial.FindingID, []string{"artifact:" + success}); !ok {
+		t.Fatal("explicitly referenced 200 artifact was not corroborated")
 	}
 }

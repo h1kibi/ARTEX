@@ -988,6 +988,40 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 	return n, err
 }
 
+// CountRunningIntents counts this exploration's currently running intents.
+func (s *ExplorationStore) CountRunningIntents() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID).Scan(&n)
+	return n, err
+}
+
+// ListPausedIntents returns every paused intent of this exploration, newest
+// first. Unlike a windowed recent-intents read it is not truncated, so a route
+// parked on a human checkpoint stays visible in the overview projection.
+func (s *ExplorationStore) ListPausedIntents() ([]*Node, error) {
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='paused' ORDER BY id DESC`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListNeedHumanFacts returns every fact of this exploration marked need_human,
+// newest first. The flag lives in the payload, so this query is the only
+// complete view once the recent-fact window has rolled past it.
+func (s *ExplorationStore) ListNeedHumanFacts() ([]*Node, error) {
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='fact' AND payload->>'need_human'='true' ORDER BY id DESC`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))

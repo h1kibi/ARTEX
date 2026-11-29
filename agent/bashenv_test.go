@@ -46,6 +46,18 @@ func TestBashEnvCarriesSelectedDistro(t *testing.T) {
 	}
 }
 
+// 每次运行的 shell 环境都携带 Python UTF-8 默认值，保证中文输出不受 Windows
+// 代码页影响，并且可以继续作为证据参与匹配。
+func TestBashEnvForcesPythonUTF8(t *testing.T) {
+	env := bashEnv("", "", 0, 0)
+	if !hasEnv(env, "PYTHONUTF8=1") {
+		t.Fatalf("PYTHONUTF8=1 missing from tool env: %v", env)
+	}
+	if !hasEnv(env, "PYTHONIOENCODING=utf-8") {
+		t.Fatalf("PYTHONIOENCODING=utf-8 missing from tool env: %v", env)
+	}
+}
+
 func hasEnv(env []string, want string) bool {
 	for _, kv := range env {
 		if strings.EqualFold(kv, want) {

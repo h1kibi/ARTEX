@@ -232,7 +232,7 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 	b.WriteString(string(shown))
 	if truncated {
 		fmt.Fprintf(&b, "\n[body truncated: showing %d of %d characters]", maxInlineBodyRunes, len(runes))
-		artifactName, aerr := writeHTTPArtifact(cfg.ArtifactDir, body)
+		artifactName, aerr := writeHTTPArtifact(cfg.ArtifactDir, resp.StatusCode, body)
 		switch {
 		case aerr != nil:
 			fmt.Fprintf(&b, "\nartifact_error: %s", aerr.Error())
@@ -475,14 +475,18 @@ func renderKeyHeaders(h http.Header) string {
 	return b.String()
 }
 
-func writeHTTPArtifact(dir string, body []byte) (string, error) {
+func writeHTTPArtifact(dir string, statusCode int, body []byte) (string, error) {
 	if dir == "" {
 		return "", nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
+	// 状态码写进文件名后，核验无需依赖最近 100 条快照也能识别错误页产物。
 	name := fmt.Sprintf("http-%d.body", time.Now().UnixNano())
+	if statusCode > 0 {
+		name = fmt.Sprintf("http-%d-%d.body", time.Now().UnixNano(), statusCode)
+	}
 	if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
 		return "", err
 	}

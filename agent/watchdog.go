@@ -183,17 +183,37 @@ func (w *Watchdog) Analyze(ctx context.Context, runID string, snapshot json.RawM
 	return report, nil
 }
 
-// ParseWatchdogReport accepts a bare JSON object or one wrapped in a single
-// markdown fence. It does not invent missing fields; Validate rejects them.
+// ParseWatchdogReport 接受裸 JSON 对象或包裹在单个 markdown 围栏中的对象。校验前
+// 会根据 classification 补全缺失的 recommended_action，因为二者的取值本来就一一
+// 对应；模型显式给出的冲突组合仍然由 Validate 拒绝。
 func ParseWatchdogReport(text string) (WatchdogReport, error) {
 	var report WatchdogReport
 	if err := parseJSONObject(text, &report); err != nil {
 		return report, err
 	}
+	if strings.TrimSpace(report.RecommendedAction) == "" {
+		report.RecommendedAction = defaultWatchdogAction(report.Classification)
+	}
 	if err := report.Validate(); err != nil {
 		return report, err
 	}
 	return report, nil
+}
+
+// defaultWatchdogAction 把 classification 映射为它唯一允许的动作；未知分类没有
+// 映射，返回空值并交给 Validate 报错。
+func defaultWatchdogAction(classification string) string {
+	switch classification {
+	case WatchdogContinue:
+		return WatchdogActionNone
+	case WatchdogTerminate:
+		return WatchdogActionKill
+	case WatchdogAskUser:
+		return WatchdogActionAskUser
+	case WatchdogProviderError:
+		return WatchdogActionRetryProvider
+	}
+	return ""
 }
 
 // parseJSONObject accepts a bare JSON object or one wrapped in a single

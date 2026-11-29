@@ -1146,7 +1146,49 @@ func plannerHeartbeatInterval(t *Task) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-// resetPlannerTimer 安全重臂一个可能已触发的 Timer(标准 Stop→drain→Reset 模式)。
+// shouldSkipIdleHeartbeat 判断这一轮心跳规划是否只会重复读取没有变化的队列。
+// 只有全部条件成立才跳过:没有待处理事件、任务处于正常运行状态、Watchdog 开启、
+// 仍有未完成目标、所有 worker 槽位都在跑、前沿还有排队意图。任一查询报错都保留
+// 本轮规划,因为读失败时跳过可能让任务再等一个完整心跳周期。
+func (e *Engine) shouldSkipIdleHeartbeat(t *Task) bool {
+	if e == nil || t == nil || t.Store == nil || e.m == nil || e.m.pg == nil {
+		return false
+	}
+	if t.HasPendingTriggers() {
+		return false
+	}
+	if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+		return false
+	}
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return false
+	}
+	if !e.m.pg.GetBool(settingWatchdogEnabled, false) {
+		return false
+	}
+	openGoal, err := t.Store.HasOpenGoal()
+	if err != nil || !openGoal {
+		return false
+	}
+	workerCap := e.TaskWorkerCount(t.ID)
+	if workerCap <= 0 {
+		workerCap = e.m.Workers()
+	}
+	if workerCap <= 0 {
+		return false
+	}
+	running, err := t.Store.CountRunningIntents()
+	if err != nil || running < workerCap {
+		return false
+	}
+	openCount, err := t.Store.CountOpenIntents()
+	if err != nil || openCount <= 0 {
+		return false
+	}
+	return true
+}
+
+// resetPlannerTimer 安全重臂一个可能已触发的 Timer(标准 Stop→drain→Reset 模式).
 func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	if !timer.Stop() {
 		select {
@@ -1266,7 +1308,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			runRound("edge") // worker 结束 / finding / kill / resume / seed 首轮
 		case <-heartbeat.C:
 			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
-			runRound("heartbeat")
+			// 满载且开启 Watchdog 时,这轮没有新事件可处理,跳过空转的规划调用。
+			if !e.shouldSkipIdleHeartbeat(t) {
+				runRound("heartbeat")
+			}
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
 		resetPlannerTimer(heartbeat, interval)

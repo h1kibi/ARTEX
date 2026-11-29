@@ -560,7 +560,10 @@ func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h
 	}
-	return hostport
+	// A bare bracketed IPv6 literal ("[::1]") has no port, so SplitHostPort
+	// rejects it. Unbracketing keeps it recognizable to net.ParseIP, otherwise
+	// the egress gate never matches an IP/CIDR rule against it.
+	return strings.Trim(hostport, "[]")
 }
 
 // ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
@@ -683,14 +686,32 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
 	}
-	if tag, ok := tagFromProxyAuth(f.Request.Header); ok {
+	tag, tagged := tagFromProxyAuth(f.Request.Header)
+	if tagged && !tag.zero() {
 		s.t.setTag(f, tag)
 		s.t.setAddrTag(flowRemoteAddr(f), tag)
+	} else if f.Request.Method != http.MethodConnect && f.Request.URL != nil &&
+		strings.EqualFold(f.Request.URL.Scheme, "http") {
+		// A plaintext keep-alive connection can carry many requests. One without
+		// a credential must not inherit the previous request's tag, or its
+		// exchange is attributed to the wrong run. HTTPS requests inside a
+		// tunnel keep inheriting the CONNECT-time tag, which is the only place
+		// the credential is sent.
+		s.t.clearPlainRequestTag(f)
 	}
 	f.Request.Header.Del(proxyAuthHeader)
 	// Egress scope gate: filling f.Response here makes go-mitmproxy answer the
 	// client directly and never contact the target (the documented addon contract).
-	s.t.gateEgress(f)
+	if s.t.gateEgress(f) {
+		return
+	}
+	// 客户端可能在同一条代理连接上依次向多个明文 HTTP 目标主机发包，也可能中途
+	// 取消请求。go-mitmproxy 默认把整条连接绑定到首个目标主机的上游套接字，后续
+	// 请求的响应会从该套接字读回，造成不同目标之间的响应串流。启用独立上游连接池
+	// 后每条请求由标准连接池按目标主机挑选上游连接，同时保留出口代理门禁与录制。
+	if f.Request.URL != nil && strings.EqualFold(f.Request.URL.Scheme, "http") {
+		f.UseSeparateClient = true
+	}
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If

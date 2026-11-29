@@ -1,6 +1,40 @@
 package agent
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
+
+// 模型省略 recommended_action 时，按 classification 的唯一映射补全；显式冲突
+// 的组合与空 summary 仍然必须报错。
+func TestParseWatchdogReportFillsMissingAction(t *testing.T) {
+	cases := []struct {
+		class  string
+		action string
+	}{
+		{WatchdogContinue, WatchdogActionNone},
+		{WatchdogTerminate, WatchdogActionKill},
+		{WatchdogAskUser, WatchdogActionAskUser},
+		{WatchdogProviderError, WatchdogActionRetryProvider},
+	}
+	for _, tc := range cases {
+		text := fmt.Sprintf(`{"classification":%q,"summary":"工具仍在输出","confidence":"medium"}`, tc.class)
+		report, err := ParseWatchdogReport(text)
+		if err != nil {
+			t.Fatalf("%s without action rejected: %v", tc.class, err)
+		}
+		if report.RecommendedAction != tc.action {
+			t.Fatalf("%s filled action %q want %q", tc.class, report.RecommendedAction, tc.action)
+		}
+	}
+
+	if _, err := ParseWatchdogReport(`{"classification":"continue","summary":"x","recommended_action":"kill"}`); err == nil {
+		t.Fatal("explicit conflicting pair accepted")
+	}
+	if _, err := ParseWatchdogReport(`{"classification":"continue","recommended_action":"none"}`); err == nil {
+		t.Fatal("empty summary accepted")
+	}
+}
 
 func TestParseWatchdogReport(t *testing.T) {
 	valid := `{"classification":"continue","summary":"工具仍有输出","evidence":["阶段是工具","最近两分钟有结果"],"confidence":"medium","recommended_action":"none","reason":"正常长任务"}`

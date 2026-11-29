@@ -159,6 +159,17 @@ func (t *Traffic) setTag(f *proxy.Flow, tag exchangeTag) {
 	}
 }
 
+// clearPlainRequestTag drops the tag remembered for this plaintext request's
+// connection and client address. Without it an untagged request on a reused
+// keep-alive connection is stamped with the previous request's (TaskID,
+// IntentID).
+func (t *Traffic) clearPlainRequestTag(f *proxy.Flow) {
+	if k := tagKey(f); k != "" {
+		t.tags.Delete(k)
+	}
+	t.tags.Delete(addrTagKey(flowRemoteAddr(f)))
+}
+
 // tagFor returns the tag to stamp on the exchange being recorded. For an
 // uncaptured (tunneled) connection the CONNECT request carried the credential, so
 // the flow has no header of its own and the stored connection tag is used.

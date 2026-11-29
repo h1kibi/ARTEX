@@ -1,18 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 // wireFindingEvidenceVerification installs the background half of the Auto-Triager
@@ -268,20 +272,48 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 		}
 	}
 
-	snapshots, err := store.ToolOutputsForFindingCorroboration(intentID, activityIDs, 40)
+	snapshots, err := store.ToolOutputsForFindingCorroboration(intentID, activityIDs, 100)
 	if err != nil {
 		log.Printf("[triage] finding %d 读取工具输出失败: %v", findingID, err)
 		return false, ""
 	}
+	// Spill files live beneath the producing task's own directory. Rooting the
+	// reader there keeps a forged <persisted-output> path from pulling another
+	// task's file into this corroboration.
+	spillRoot := s.m.dir
+	if taskID > 0 {
+		spillRoot = filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10))
+	}
+	excludedBodies := map[string]bool{}
 	var corpus []string
 	for _, snap := range snapshots {
+		if snap.Tool == "http_request" {
+			status, body, artifact, ok := parseHTTPRequestDetail(snap.Detail)
+			if !ok {
+				continue
+			}
+			if !httpSuccessStatus(status) {
+				// A body on a 4xx/5xx is an error page. Remember its artifact so
+				// the automatic http-*.body scan below ignores it too.
+				if artifact != "" {
+					excludedBodies[artifact] = true
+				}
+				continue
+			}
+			// Only the response body is evidence; url:/header metadata is not.
+			if body == "" || isLoginBounce(body) {
+				continue
+			}
+			corpus = append(corpus, body)
+			continue
+		}
 		for _, text := range []string{snap.Summary, snap.Detail} {
 			if text == "" {
 				continue
 			}
 			corpus = append(corpus, text)
 			for _, p := range spillOutputPaths(text) {
-				if path, ok := s.confinedFile(s.m.dir, p); ok {
+				if path, ok := s.confinedFile(spillRoot, p); ok {
 					if body := readFileHead(path, 256<<10); body != "" {
 						corpus = append(corpus, body)
 					}
@@ -301,12 +333,58 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 			if verr != nil {
 				continue
 			}
+			base := filepath.Base(clean)
+			if !httpBodyArtifactAllowed(base, excludedBodies) {
+				continue
+			}
+			_, _, isHTTPBody := parseHTTPBodyFileName(base)
 			for _, root := range roots {
 				if path, ok := s.confinedFile(root, filepath.Join(root, filepath.FromSlash(clean))); ok {
 					if body := readFileHead(path, 256<<10); body != "" {
+						if isHTTPBody && isLoginBounce(body) {
+							break
+						}
 						corpus = append(corpus, body)
 					}
 					break
+				}
+			}
+		}
+		// HTTP 工具把每次响应正文写成本意图目录下的 http-<unixNano>.body。
+		// 报告没有显式引用这些产物时,最新响应往往就是证据本身,因此按文件名
+		// 降序(时间越新越靠前)读取一个受控窗口。
+		if intentID > 0 {
+			intentDir := filepath.Join(taskDir, "i"+strconv.FormatInt(intentID, 10))
+			if entries, derr := os.ReadDir(intentDir); derr == nil {
+				names := make([]string, 0, len(entries))
+				for _, entry := range entries {
+					name := entry.Name()
+					if entry.Type().IsRegular() {
+						if _, _, isBody := parseHTTPBodyFileName(name); isBody && httpBodyArtifactAllowed(name, excludedBodies) {
+							names = append(names, name)
+						}
+					}
+				}
+				sort.Sort(sort.Reverse(sort.StringSlice(names)))
+				var readBytes int64
+				for i, name := range names {
+					if i >= 20 || readBytes >= 2<<20 {
+						break
+					}
+					path, ok := s.confinedFile(intentDir, filepath.Join(intentDir, name))
+					if !ok {
+						continue
+					}
+					limit := int64(256 << 10)
+					if remaining := int64(2<<20) - readBytes; remaining < limit {
+						limit = remaining
+					}
+					body := readFileHead(path, limit)
+					if body == "" || isLoginBounce(body) {
+						continue
+					}
+					readBytes += int64(len(body))
+					corpus = append(corpus, body)
 				}
 			}
 		}
@@ -340,6 +418,125 @@ func (s *Server) confinedFile(root, candidate string) (string, bool) {
 	return realPath, true
 }
 
+// httpSuccessStatus reports whether a status returned requested content. It
+// matches the accepted set in assessImpact, so the two corroboration paths never
+// disagree about what counts as success.
+func httpSuccessStatus(status int) bool {
+	switch status {
+	case 200, 201, 202, 203, 206:
+		return true
+	}
+	return false
+}
+
+// isLoginBounce reports whether body is an auth form/challenge rather than the
+// claimed content. A 200 login page is the most common false-positive shape.
+func isLoginBounce(body string) bool {
+	lower := strings.ToLower(body)
+	for _, m := range loginMarkers {
+		if strings.Contains(lower, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseHTTPBodyFileName splits an http_request artifact name into its response
+// status. Current artifacts are http-<unixNano>-<status>.body; the legacy
+// http-<unixNano>.body shape parses with hasStatus=false so old files still scan.
+// Any other name is rejected, which also keeps a crafted tool result from
+// pointing the scanner at arbitrary files.
+func parseHTTPBodyFileName(name string) (status int, hasStatus, ok bool) {
+	if !strings.HasPrefix(name, "http-") || !strings.HasSuffix(name, ".body") {
+		return 0, false, false
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(name, "http-"), ".body")
+	if mid == "" {
+		return 0, false, false
+	}
+	if dash := strings.IndexByte(mid, '-'); dash >= 0 {
+		left, right := mid[:dash], mid[dash+1:]
+		if !allASCIIDigits(left) || !allASCIIDigits(right) {
+			return 0, false, false
+		}
+		n, err := strconv.Atoi(right)
+		if err != nil {
+			return 0, false, false
+		}
+		return n, true, true
+	}
+	if !allASCIIDigits(mid) {
+		return 0, false, false
+	}
+	return 0, false, true
+}
+
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// httpBodyArtifactAllowed is the single gate both the explicit artifact list and
+// the automatic intent-directory scan consult. A name recorded as an error-page
+// artifact is refused, and a status-bearing name must decode to a success status.
+// Non-http artifacts pass through untouched.
+func httpBodyArtifactAllowed(baseName string, excluded map[string]bool) bool {
+	if excluded[baseName] {
+		return false
+	}
+	if status, hasStatus, ok := parseHTTPBodyFileName(baseName); ok && hasStatus {
+		return httpSuccessStatus(status)
+	}
+	return true
+}
+
+// parseHTTPRequestDetail splits a rendered http_request result into its status
+// code, response body and (when truncated) artifact filename. The renderer
+// writes "HTTP <code> <text>\nurl: ...\n...\nbody:\n<body>" and appends
+// "\n[body truncated: ...]" / "\nartifact_path: <name>" after the body.
+func parseHTTPRequestDetail(detail string) (status int, body, artifact string, ok bool) {
+	line, rest, _ := strings.Cut(detail, "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 2 || fields[0] != "HTTP" {
+		return 0, "", "", false
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, "", "", false
+	}
+	// 用末尾标记定位：目标网页正文里伪造的 artifact_path: 不能覆盖真实尾部路径。
+	const artifactMarker = "\nartifact_path: "
+	if i := strings.LastIndex(rest, artifactMarker); i >= 0 {
+		name := strings.TrimSpace(rest[i+len(artifactMarker):])
+		if j := strings.IndexByte(name, '\n'); j >= 0 {
+			name = strings.TrimSpace(name[:j])
+		}
+		artifact = name
+	}
+	const bodyMarker = "\nbody:\n"
+	raw := rest
+	if i := strings.Index(raw, bodyMarker); i >= 0 {
+		raw = raw[i+len(bodyMarker):]
+	} else if strings.HasPrefix(raw, "body:\n") {
+		raw = raw[len("body:\n"):]
+	} else {
+		return code, "", artifact, true
+	}
+	for _, marker := range []string{"\n[body truncated:", "\nartifact_path:", "\ncookie_save_error:"} {
+		if i := strings.Index(raw, marker); i >= 0 {
+			raw = raw[:i]
+		}
+	}
+	return code, raw, artifact, true
+}
+
 func readFileHead(path string, limit int64) string {
 	fh, err := os.Open(path)
 	if err != nil {
@@ -350,7 +547,24 @@ func readFileHead(path string, limit int64) string {
 	if err != nil {
 		return ""
 	}
-	return string(b)
+	// UTF-16 文件每个 ASCII 字符都夹一个 \x00,直接当 UTF-8 使用会让证据匹配失效。
+	// 只在三种字节序标记前缀上解码,没有标记的普通文本与二进制产物保持原始字节。
+	hasBOM := bytes.HasPrefix(b, []byte{0xFF, 0xFE}) ||
+		bytes.HasPrefix(b, []byte{0xFE, 0xFF}) ||
+		bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	if !hasBOM {
+		return string(b)
+	}
+	// LimitReader can stop between the two bytes of a UTF-16 code unit. Drop the
+	// dangling byte so the decoder does not reject the whole prefix.
+	if len(b)%2 == 1 && (bytes.HasPrefix(b, []byte{0xFF, 0xFE}) || bytes.HasPrefix(b, []byte{0xFE, 0xFF})) {
+		b = b[:len(b)-1]
+	}
+	decoded, _, err := transform.Bytes(unicode.BOMOverride(unicode.UTF8.NewDecoder()), b)
+	if err != nil {
+		return string(b)
+	}
+	return string(decoded)
 }
 
 // spillOutputPaths extracts the SDK spill-file paths from a truncated tool result.

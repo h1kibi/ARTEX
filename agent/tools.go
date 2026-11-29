@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -573,6 +574,108 @@ func appendUniqueInt64(dst []int64, values ...int64) []int64 {
 	return dst
 }
 
+// countDistinctTargetHosts 统计一组资产分别归属多少台目标主机。同一个 IP 上的
+// ip 资产、其 service 资产与 endpoint 资产属于同一台主机，只算一个；域名按
+// DomainKey 归一，URL 取其主机名。同一 IP 后承载多个域名的虚拟主机按域名各算
+// 一个目标，只有唯一映射的域名与 IP 资产才归并。查不到资产时按资产 id 各算
+// 一个，避免把校验失败误判成单目标。没有 AssetStore 的纯内存单测保持按资产
+// 个数判断。
+func countDistinctTargetHosts(as *db.AssetStore, assetIDs []int64) (int, error) {
+	unique := appendUniqueInt64(nil, assetIDs...)
+	if len(unique) <= 1 || as == nil {
+		return len(unique), nil
+	}
+	assets, err := as.GetByIDs(unique)
+	if err != nil {
+		return 0, err
+	}
+	byID := make(map[int64]*db.Asset, len(assets))
+	for _, a := range assets {
+		byID[a.ID] = a
+	}
+	type hostOwner struct {
+		id     int64
+		domKey string
+		ipKey  string
+	}
+	owners := make([]hostOwner, 0, len(unique))
+	for _, id := range unique {
+		owner := hostOwner{id: id}
+		if ast := byID[id]; ast != nil {
+			if d := db.DomainKey(ast.Domain); d != "" {
+				owner.domKey = "dom:" + d
+			}
+			if parsed := net.ParseIP(strings.TrimSpace(ast.IP)); parsed != nil {
+				owner.ipKey = "ip:" + parsed.String()
+			}
+			if astURL := strings.TrimSpace(ast.URL); astURL != "" && (owner.domKey == "" || owner.ipKey == "") {
+				if u, err := url.Parse(astURL); err == nil && u.Hostname() != "" {
+					if parsed := net.ParseIP(u.Hostname()); parsed != nil {
+						if owner.ipKey == "" {
+							owner.ipKey = "ip:" + parsed.String()
+						}
+					} else if d := db.DomainKey(u.Hostname()); d != "" && owner.domKey == "" {
+						owner.domKey = "dom:" + d
+					}
+				}
+			}
+		}
+		owners = append(owners, owner)
+	}
+	// 域名与 IP 同时已知的资产建立唯一映射；同一 IP 对应多个域名时该映射失效，
+	// 每个域名仍各自算一个目标。
+	ipToDom := map[string]string{}
+	ipAmbiguous := map[string]bool{}
+	for _, owner := range owners {
+		if owner.domKey == "" || owner.ipKey == "" {
+			continue
+		}
+		if prev, ok := ipToDom[owner.ipKey]; ok && prev != owner.domKey {
+			ipAmbiguous[owner.ipKey] = true
+			continue
+		}
+		ipToDom[owner.ipKey] = owner.domKey
+	}
+	hosts := make(map[string]bool, len(unique))
+	for _, owner := range owners {
+		switch {
+		case owner.domKey != "":
+			hosts[owner.domKey] = true
+		case owner.ipKey != "":
+			if !ipAmbiguous[owner.ipKey] {
+				if dom, ok := ipToDom[owner.ipKey]; ok {
+					hosts[dom] = true
+					continue
+				}
+			}
+			hosts[owner.ipKey] = true
+		default:
+			hosts[fmt.Sprintf("asset:%d", owner.id)] = true
+		}
+	}
+	return len(hosts), nil
+}
+
+// effectiveFindingTriageState returns the finding's triage state as it stands
+// right now: an explicit payload value wins over the node state, and a
+// confirmation whose evidence version moved on is reported as verifying. The
+// planner overview and the goal gate therefore agree on one verdict.
+func effectiveFindingTriageState(n *db.Node, payload map[string]any) string {
+	state := ""
+	if payload != nil {
+		if ts, ok := payload["triage_state"].(string); ok {
+			state = strings.TrimSpace(ts)
+		}
+	}
+	if state == "" && n != nil {
+		state = n.State
+	}
+	if state == TriageConfirmed && ConfirmationIsStale(n) {
+		return TriageVerifying
+	}
+	return state
+}
+
 // compactFinding is compactNode plus the vuln-specific vulnclass/severity.
 func compactFinding(n *db.Node) map[string]any {
 	var p map[string]any
@@ -587,6 +690,9 @@ func compactFinding(n *db.Node) map[string]any {
 	if sv, ok := p["severity"]; ok && sv != nil && sv != "" {
 		m["severity"] = sv
 	}
+	// triage_state 是自动分诊的真实核验状态（confirmed/verifying）；过期确认
+	// 降级为 verifying，与 prove_goal 的判定一致。
+	m["triage_state"] = effectiveFindingTriageState(n, p)
 	return m
 }
 
@@ -859,8 +965,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// 非 probe 档位的意图只验证一个目标：多目标会被同一份上下文互相干扰，
 	// 也会让后续阶段拿不到干净现场。广度测绘用 probe；多目标按单个主机或服务
 	// 分别提交为独立意图。
-	if t.worker != "human" && effort != db.EffortProbe && len(anchors) > 1 {
-		return 0, fmt.Errorf("effort=%s 的验证与利用意图只能绑定单个目标资产（当前传入 %d 个 asset_ids）；广度存活或端口测绘请改用 effort=\"probe\"，多目标深入验证请按单个主机或服务分别提交为独立意图放入 intents 数组批量提交", effort, len(anchors))
+	if t.worker != "human" && effort != db.EffortProbe {
+		distinctHosts, err := countDistinctTargetHosts(t.as, anchors)
+		if err != nil {
+			return 0, fmt.Errorf("检查目标资产主机归属失败：%w", err)
+		}
+		if distinctHosts > 1 {
+			return 0, fmt.Errorf("effort=%s 的验证与利用意图只能绑定单个目标资产（当前传入 %d 个 asset_ids）；广度存活或端口测绘请改用 effort=\"probe\"，多目标深入验证请按单个主机或服务分别提交为独立意图放入 intents 数组批量提交", effort, len(anchors))
+		}
 	}
 	// The legacy numeric budget is never enforced, so it must never reject a call
 	// either: a model still echoing the old schema (or a stale prompt) gets its
@@ -917,8 +1029,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		// The single-target rule must see the MERGED asset set: a multi-target
 		// probe route promoted in place to standard/deep would keep several
 		// targets on one route and defeat the per-route cooldown.
-		if t.worker != "human" && effort != db.EffortProbe && len(routeAssets) > 1 {
-			return 0, fmt.Errorf("原路线 #%d 关联了 %d 个目标资产（广度测绘路线），进入 effort=%s 验证与利用阶段时禁止沿用多目标路线接续；请省略 continuation_of，针对单个目标 asset_id 新建独立路线并在 parent_ids 引用测绘产出的事实节点", routeID, len(routeAssets), effort)
+		if t.worker != "human" && effort != db.EffortProbe {
+			distinctHosts, err := countDistinctTargetHosts(t.as, routeAssets)
+			if err != nil {
+				return 0, fmt.Errorf("检查目标资产主机归属失败：%w", err)
+			}
+			if distinctHosts > 1 {
+				return 0, fmt.Errorf("原路线 #%d 关联了 %d 个目标资产（广度测绘路线），进入 effort=%s 验证与利用阶段时禁止沿用多目标路线接续；请省略 continuation_of，针对单个目标 asset_id 新建独立路线并在 parent_ids 引用测绘产出的事实节点", routeID, len(routeAssets), effort)
+			}
 		}
 		done, msg, err := t.suspendedRouteMessage(routeID, effort, routeAssets, parents)
 		if err != nil {
@@ -1271,8 +1389,34 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				routeID = db.ParseIntentRoute(n).RouteID
 			}
 		}
+		// 标题缺省时依次回退到摘要首行与漏洞类别，保证入库标题永不为空串。
+		name := strings.TrimSpace(a.Name)
+		if name == "" {
+			name = oneLineRunes(strings.TrimSpace(a.Summary), 80)
+		}
+		if name == "" {
+			name = strings.TrimSpace(a.VulnClass)
+		}
+		assetIDs := appendUniqueInt64(nil, pidList(a.AssetIDs)...)
+		// 资产与探索节点使用独立的 id 空间：先确认每个 asset_id 真实存在，避免
+		// exploration_anchors 的外键约束把整条漏洞记录一起回滚。
+		if t.as != nil && len(assetIDs) > 0 {
+			found, err := t.as.GetByIDs(assetIDs)
+			if err != nil {
+				return actool.Errorf("校验受影响资产失败：" + err.Error()), nil
+			}
+			seen := make(map[int64]bool, len(found))
+			for _, ast := range found {
+				seen[ast.ID] = true
+			}
+			for _, aid := range assetIDs {
+				if !seen[aid] {
+					return actool.Errorf(fmt.Sprintf("asset_id %d 不存在于资产表（资产与探索节点使用独立的 id 空间，请通过 list_assets 确认有效资产 id）", aid)), nil
+				}
+			}
+		}
 		runInfo := RunInfoFrom(ctx)
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), EvidenceRefs: evidenceRefs, RouteID: routeID, RunID: runInfo.RunID, TriageState: verdict.State}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, EvidenceRefs: evidenceRefs, RouteID: routeID, RunID: runInfo.RunID, TriageState: verdict.State}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1427,7 +1571,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"checkpoint_fact_id": idp("decision 引用的 checkpoint fact id"),
 			"confidence":         str("observed（输出里直接看到）| inferred（据现象推断）。claim 必填。"),
 			"asset_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
-		}, "summary"),
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			in = normalizeToolInputArrays(in,
 				"facts", "asset_ids", "evidence_refs", "source_activity_ids",
@@ -1438,6 +1582,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				factItem            // 单条模式 + 批量默认 intent_id
 			}
 			_ = json.Unmarshal(in, &a)
+			if a.Facts != nil && len(a.Facts) == 0 {
+				return actool.Errorf("facts 不能为空"), nil
+			}
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {
@@ -1472,7 +1619,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				switch strings.TrimSpace(it.ProgressEvent) {
 				case "finding_written":
 					ledgerReminder = true
-				case "validated_weakness":
+				case "validated_weakness", "objective_milestone", "privilege_change":
 					if strings.TrimSpace(it.Evidence) != "" || len(it.EvidenceRefs) > 0 {
 						ledgerReminder = true
 					}
@@ -1926,7 +2073,7 @@ func (t *ToolSet) cancelIntentTool() actool.CoreTool {
 // as last_text with an explicit running state instead of presenting a retryable
 // model_error as the work's final answer.
 func (t *ToolSet) getWorkerOutput() actool.CoreTool {
-	return t.readExpTool("get_worker_output", "取本任务或直接关联任务某条意图(work)的输出。关联任务结果带 source_task_id/inherited=true 且只读。意图已结束(done/blocked/exhausted/stopped)时返回 final_text；仍 open/running/paused 时只返回 state、running=true 和 last_text，last_text 不是最终结论。",
+	return t.readExpTool("get_worker_output", "取本任务或直接关联任务某条意图(work)的输出。关联任务结果带 source_task_id/inherited=true 且只读。意图已结束(done/blocked/exhausted/stopped)时返回 final_text；仍 open/running 时返回 state、running=true 和 last_text；处于 paused（等待人工介入）时返回 running=false、paused=true 和 last_text；仅已结束时返回 final_text。",
 		obj(map[string]any{"intent_id": idp("意图 id（= work 句柄）")}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1978,12 +2125,21 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 					"last_text": activityText(pick),
 					"notice":    "该意图仍在运行或排队，当前输出不是最终结论；实时状态用 graph_overview，执行过程用 get_worker_trace。",
 				}
+				// paused 不是执行中：意图已让出执行槽，等人工补充信息后恢复。
+				if intentNode.State == "paused" {
+					result["running"] = false
+					result["paused"] = true
+					result["notice"] = "该意图当前处于人工介入挂起状态（paused），未占用执行槽；人工在会话中补充信息后可继续，同目标免认证方向可另建独立路线。"
+				}
 				if pick != nil {
 					result["summary"] = pick.Summary
 					result["is_error"] = pick.IsError
 				}
 				result["worker_seconds"] = intentWorkerSeconds(intentNode)
 				result["worker_runs"] = intentNode.WorkerRuns
+				if intentNode.TerminalReason != "" {
+					result["terminal_reason"] = intentNode.TerminalReason
+				}
 				if intentNode.Inherited {
 					inheritedMap(result, intentNode.SourceTaskID)
 				}
@@ -1994,16 +2150,17 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 				pick = lastText
 			}
 			if pick == nil {
-				if intentNode.Inherited {
-					return jsonResult(inheritedMap(map[string]any{
-						"intent_id": id, "state": intentNode.State, "final": true,
-						"final_text": "（该 work 尚无任何输出）",
-					}, intentNode.SourceTaskID))
-				}
-				return jsonResult(map[string]any{
+				empty := map[string]any{
 					"intent_id": id, "state": intentNode.State, "final": true,
 					"final_text": "（该 work 尚无任何输出）",
-				})
+				}
+				if intentNode.TerminalReason != "" {
+					empty["terminal_reason"] = intentNode.TerminalReason
+				}
+				if intentNode.Inherited {
+					return jsonResult(inheritedMap(empty, intentNode.SourceTaskID))
+				}
+				return jsonResult(empty)
 			}
 			result := map[string]any{
 				"intent_id": id, "state": intentNode.State, "final": true,
@@ -2011,6 +2168,9 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 				"summary":    pick.Summary, "is_error": pick.IsError,
 				"worker_seconds": intentWorkerSeconds(intentNode),
 				"worker_runs":    intentNode.WorkerRuns,
+			}
+			if intentNode.TerminalReason != "" {
+				result["terminal_reason"] = intentNode.TerminalReason
 			}
 			if intentNode.Inherited {
 				inheritedMap(result, intentNode.SourceTaskID)
@@ -2121,6 +2281,9 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				}
 				result := map[string]any{"intent_id": id, "state": intentNode.State, "steps": steps, "returned_step_ids": ids,
 					"worker_seconds": intentWorkerSeconds(intentNode), "worker_runs": intentNode.WorkerRuns}
+				if intentNode.TerminalReason != "" {
+					result["terminal_reason"] = intentNode.TerminalReason
+				}
 				if len(omitted) > 0 {
 					// returned_step_ids/omitted_step_ids let the model decide programmatically
 					// whether another call is worth it; the notice states the same in prose.
@@ -2148,6 +2311,9 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 			}
 			result := map[string]any{"intent_id": id, "state": intentNode.State, "steps": traceSteps(acts, intentNode.State),
 				"worker_seconds": intentWorkerSeconds(intentNode), "worker_runs": intentNode.WorkerRuns}
+			if intentNode.TerminalReason != "" {
+				result["terminal_reason"] = intentNode.TerminalReason
+			}
 			if intentNode.Inherited {
 				inheritedMap(result, intentNode.SourceTaskID)
 			}

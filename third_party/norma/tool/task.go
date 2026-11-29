@@ -784,7 +784,13 @@ func tailFile(path string, maxBytes int) (string, error) {
 // UTF-8 without a BOM for every stream, no progress bars on stderr, and the
 // curl/wget aliases removed so those names reach the native executables. The
 // other built-in aliases (sleep, cat, ...) stay for existing scripts.
-const windowsPowerShellPrelude = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; Remove-Item Alias:curl,Alias:wget -Force -ErrorAction SilentlyContinue;\n"
+//
+// 只读 cmdlet 默认按 UTF-8 解码，避免中文与全角标点经 CP936 解码后损坏。禁止在此
+// 配置 Out-File、Set-Content 或通配符 *:Encoding：Windows PowerShell 5.1 的 utf8
+// 编码写入文件时会附加 3 字节 BOM，污染二进制载荷与签名原文。
+// PowerShell 6+ 默认已是无 BOM 的 UTF-8，且 Get-Content 的 -AsByteStream 与
+// -Encoding 互斥；只在 5.1 上设置编码默认值，避免在 pwsh.exe 上破坏二进制读取。
+const windowsPowerShellPrelude = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; Remove-Item Alias:curl,Alias:wget -Force -ErrorAction SilentlyContinue; if ($PSVersionTable.PSVersion.Major -lt 6) { $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Import-Csv:Encoding'] = 'utf8' };\n"
 
 var (
 	windowsPowerShellOnce sync.Once

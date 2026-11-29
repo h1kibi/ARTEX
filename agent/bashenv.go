@@ -18,6 +18,9 @@ import (
 // non-worker call sites keep their previous behaviour.
 func bashEnv(proxyAddr, caCert string, taskID, intentID int64) []string {
 	env := proxyEnv(traffic.ProxyURLWithTag(proxyAddr, taskID, intentID), caCert)
+	// 统一让 Python 使用 UTF-8 处理源码与标准输出：Windows 主机使用 GBK 代码页时，
+	// 中文输出会乱码或触发 UnicodeEncodeError，工具回显将无法与报告文字匹配。
+	env = append(env, "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 	// Three-way: a selected distro is passed through; an EXPLICIT disable is passed
 	// through as the disable token so the tool layer cannot fall back to the
 	// machine's default distro; "nothing configured" omits the variable entirely.

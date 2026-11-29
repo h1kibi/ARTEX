@@ -264,13 +264,28 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if ev.RecentToolResult != "" {
 				recent += "最近工具结果：" + ev.RecentToolResult + "。"
 			}
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）被 Watchdog 终止。%s终止原因：%s。终止状态：%s。最后一次有效写入：%s。最近阶段：%s。%s已写入事实：%d，已写入资产：%d，已登记漏洞：%d。请读取执行过程，判断是否重新派发、换一种打法或封住该方向；不要自动重跑同一条意图。",
+			// 终止现场只有过程摘要，补充该路线最新检查点，规划者可直接判断进度。
+			checkpointNote := ""
+			routeID := int64(0)
+			if n, err := ts.GetNode(ev.IntentID); err == nil && n != nil {
+				routeID = db.ParseIntentRoute(n).RouteID
+			}
+			if routeID > 0 {
+				if cp, err := ts.LatestCheckpointForRoute(routeID); err == nil && cp != nil {
+					cpPayload := db.ParseFactPayload(cp.Payload)
+					checkpointNote = fmt.Sprintf("最新检查点(#%d)：%s。", cp.ID, oneLineRunes(strings.TrimSpace(cpPayload.Summary), 160))
+				}
+			}
+			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）被 Watchdog 终止。%s终止原因：%s。终止状态：%s。最后一次有效写入：%s。最近阶段：%s。%s已写入事实：%d，已写入资产：%d，已登记漏洞：%d。%s请结合最新检查点与已写入事实判断是否换一种机理另派或停止该方向，仅在摘要不足以判断时按需调用 get_worker_trace；不要自动重跑同一条意图。",
 				ev.IntentID, intentSummary(ts, ev.IntentID), cycle, ev.Detail, ev.Summary,
-				lastOutput, ev.Phase, recent, ev.Facts, ev.Assets, ev.Findings))
+				lastOutput, ev.Phase, recent, ev.Facts, ev.Assets, ev.Findings, checkpointNote))
 		default: // "done"
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 结束，输出结论：%s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("；本意图新产生的事实 id：%s ", fids))
+			}
+			if summary := factsYieldedSummary(ts, ev.IntentID); summary != "" {
+				b.WriteString(fmt.Sprintf("；新事实摘要：%s", summary))
 			}
 		}
 	}
@@ -291,6 +306,41 @@ func factIDsYielded(ts *db.ExplorationStore, id int64) string {
 		parts[i] = fmt.Sprintf("#%d", fid)
 	}
 	return strings.Join(parts, "、")
+}
+
+// factsYieldedSummary 把意图本轮新产出的事实压成可内联的一行摘要，最多列 5 条，
+// 让规划者不必额外调用 node_detail 就能看到核心结论。checkpoint 属于路线记账，
+// 不在此重复。
+func factsYieldedSummary(ts *db.ExplorationStore, id int64) string {
+	ids, err := ts.FactsYielded(id)
+	if err != nil || len(ids) == 0 {
+		return ""
+	}
+	const inlineCap = 5
+	parts := make([]string, 0, inlineCap)
+	total := 0
+	for _, fid := range ids {
+		n, err := ts.GetNode(fid)
+		if err != nil || n == nil {
+			continue
+		}
+		p := db.ParseFactPayload(n.Payload)
+		if p.FactType == db.FactTypeCheckpoint {
+			continue
+		}
+		total++
+		if len(parts) < inlineCap {
+			parts = append(parts, fmt.Sprintf("#%d(%s: %s)", fid, p.FactType, oneLineRunes(strings.TrimSpace(p.Summary), 120)))
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+	summary := strings.Join(parts, "、")
+	if total > len(parts) {
+		summary += fmt.Sprintf("等共 %d 条", total)
+	}
+	return summary
 }
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
@@ -377,7 +427,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/worker_seconds/autonomy_status/是否人工介入/last_checkpoint_id/last_summary）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/worker_seconds/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
@@ -395,7 +445,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - 已有 open/running 覆盖 → 不再生成（正在处理）。
    - 在 recent_done 里出现过 → **先看该意图的 state（每条都带）分辨怎么停的，再决定**：
      · **done（正常跑完）**：已覆盖 → 不原样重派；是否死路看它 yields 出的 fact 结论、而非 state；仅出现【材料性新机理】（新事实/资产/参数/明显不同的打法）才重派，且 summary 写清与上次的不同；换措辞、"再试一次说不定行"不算，禁止重试。
-     · **blocked（模型或网络失败、基本没探成）**：先用 get_worker_output / get_worker_trace 确认它已结束以及实际做到哪。确认是外部故障后，用 retry_work 重开原意图，复用原转录和已写回产物继续执行。running/open/paused 的意图不会被 retry_work 接受；running 用 steer_work，open 可等待或 cancel_intent（Planner 自有），paused 需要人工恢复。不要用 add_intent 给仍在运行的意图创建接续。
+     · **blocked（模型或网络失败、基本没探成）**：先用 get_worker_output / get_worker_trace 确认它已结束以及实际做到哪。确认是外部故障后，用 retry_work 重开原意图，复用原转录和已写回产物继续执行。running/open/paused 的意图不会被 retry_work 接受；running 用 steer_work，open 可等待或 cancel_intent（Planner 自有），paused 需要人工恢复。不要用 add_intent 给仍在运行的意图创建接续。当某条路线存在 paused 意图（routes 里的 paused_intent_id）等待人工处理登录验证码、多因素认证或操作确认时，保留原路线等待人工恢复，不要重复派发冲击同一受阻点的意图；若同一目标主机还存在免认证接口、公开静态资源、其他开放端口或独立的攻击机理，可省略 continuation_of 新建独立路线并行探测。
      · **exhausted（预算耗尽、探到一半被掐断，只写回部分）/ stopped（主动终止）**：都是中途结束、信息不全——先用 get_worker_output / get_worker_trace 看实际进度。要换一种打法时，用 add_intent 并把 continuation_of 设为原意图 id；原意图仍是 open/running/paused 时该字段会被拒绝。原意图已经结束，因此不会并发执行。
    - 完全无任何意图覆盖的全新方向 → 生成。
    - 所有已知方向都被仍在 open/running 的意图覆盖 → 不生成、直接结束（有在跑/在排队的 work，等它们推进）；但若只剩 recent_done 覆盖、已无 open/running 而目标未达成 → 按顶部硬底线必须另开或续派。

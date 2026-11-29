@@ -689,7 +689,7 @@ func (s *Server) seedHTTPRequestBindingsAndIntercept() {
 // SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
-const toolSchemaRefreshFlag = "tool_schema_refresh_v19_v2_1128"
+const toolSchemaRefreshFlag = "tool_schema_refresh_v21_1129"
 
 func (s *Server) refreshBuiltinToolSchemas() {
 	const flag = toolSchemaRefreshFlag
@@ -733,7 +733,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	refreshBuiltin := map[string]bool{
 		"goal_met": true, "insert_assets": true, "list_facts": true,
 		"record_fact": true, "add_intent": true, "report_finding": true,
-		"http_request": true,
+		"http_request": true, "get_worker_output": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
@@ -861,7 +861,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_strategic_view_v8"
+	const flag = "planner_prompt_strategic_view_v9"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

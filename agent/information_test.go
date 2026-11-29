@@ -746,6 +746,80 @@ func TestArtifactPathNormalization(t *testing.T) {
 	if res := callWrite(t, tool, string(outsideInput)); !res.IsError {
 		t.Fatalf("artifact outside the roots accepted: %s", res.Flatten())
 	}
+	colonInput, _ := json.Marshal(map[string]any{"summary": "colon artifact", "evidence_refs": []string{"artifact:poc.py:stream"}})
+	if res := callWrite(t, tool, string(colonInput)); !res.IsError {
+		t.Fatalf("artifact path with colon accepted: %s", res.Flatten())
+	}
+}
+
+// 根目录含多字节 Unicode 字符时，大小写折叠会改变字节长度；归一必须按路径
+// 分段比较，不能按字节位置截取。
+func TestNormalizeArtifactPathHandlesUnicodeCaseFolding(t *testing.T) {
+	for _, dir := range []string{"İntent", "KelvinK"} {
+		root := filepath.Join(t.TempDir(), dir)
+		if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ts := &ToolSet{artifactRoots: []string{root}}
+		got := ts.normalizeArtifactPath(filepath.Join(root, "sub", "out.txt"))
+		if got != "sub/out.txt" {
+			t.Fatalf("root %q normalized to %q want sub/out.txt", dir, got)
+		}
+	}
+}
+
+// 同一任务目录内的跨意图相对路径以当前意图目录为起点折叠，归一为任务根目录
+// 下的干净相对路径；越出任务根目录的路径仍然被拒绝。
+func TestArtifactCrossIntentRelativePathNormalization(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("artifact cross intent", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "worker")
+	intentID, err := ts.addOneIntent(intentItem{Summary: "cross intent artifact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetOwnerNode(intentID)
+
+	taskDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(taskDir, "i100"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "i100", "poc.py"), []byte("print(1)"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts.SetArtifactRoots(filepath.Join(taskDir, "i200"), taskDir)
+	tool := ts.recordFact()
+
+	check := func(ref string) {
+		t.Helper()
+		input, _ := json.Marshal(map[string]any{"summary": "artifact cross intent", "evidence_refs": []string{ref}})
+		res := callWrite(t, tool, string(input))
+		if res.IsError {
+			t.Fatalf("%s rejected: %s", ref, res.Flatten())
+		}
+		id := parseRecordedID(t, res.Flatten())
+		node, err := store.GetNode(id)
+		if err != nil || node == nil {
+			t.Fatalf("fact %d: %+v err=%v", id, node, err)
+		}
+		refs := db.ParseFactPayload(node.Payload).EvidenceRefs
+		if len(refs) != 1 || refs[0] != "artifact:i100/poc.py" {
+			t.Fatalf("%s stored as %v want artifact:i100/poc.py", ref, refs)
+		}
+	}
+	check(`artifact:..\i100\poc.py`)
+	check("artifact:../i100/poc.py")
+
+	outsideInput, _ := json.Marshal(map[string]any{"summary": "outside", "evidence_refs": []string{`artifact:..\..\secret.txt`}})
+	if res := callWrite(t, tool, string(outsideInput)); !res.IsError {
+		t.Fatalf("artifact outside the task root accepted: %s", res.Flatten())
+	}
 }
 
 // add_intent accepts a stringified intents array, prefixed ids ("#12"), and a
@@ -905,6 +979,71 @@ func TestAddIntentSingleTargetForValidationTiers(t *testing.T) {
 	}
 }
 
+// 单目标判据按归属主机计数：同一 IP 上的 ip、service、endpoint 资产算一台主机，
+// 新建与接续都放行；两台不同 IP 的组合仍然被拒绝。
+func TestAddIntentSingleTargetCountsHostOwnership(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("host ownership intents", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	as := d.Assets()
+	const ipA, ipB = "10.77.88.99", "10.77.88.100"
+	ipAsset, err := as.UpsertIP(db.UpsertIPReq{IP: ipA, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceAsset, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://" + ipA + ":8080/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpointAsset, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: "http://" + ipA + ":8080/login", Method: "POST", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHost, err := as.UpsertIP(db.UpsertIPReq{IP: ipB, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM assets WHERE ip IN ('` + ipA + `','` + ipB + `')`)
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(as, d.Companies())
+	sameHost := fmt.Sprintf("[%d,%d,%d]", ipAsset, serviceAsset, endpointAsset)
+
+	for _, effort := range []string{db.EffortStandard, db.EffortDeep} {
+		res := callWrite(t, ts.addIntent(), `{"summary":"test one host at `+effort+`","asset_ids":`+sameHost+`,"effort":"`+effort+`"}`)
+		if res.IsError {
+			t.Fatalf("%s intent on one host's ip+service+endpoint rejected: %s", effort, res.Flatten())
+		}
+	}
+
+	probe := callWrite(t, ts.addIntent(), `{"summary":"probe one host","asset_ids":`+sameHost+`,"effort":"probe"}`)
+	if probe.IsError {
+		t.Fatalf("probe intent on one host rejected: %s", probe.Flatten())
+	}
+	probeID, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(probe.Flatten(), "intent created: ")), 10, 64)
+	if err != nil || probeID <= 0 {
+		t.Fatalf("probe id decode: %v %q", err, probe.Flatten())
+	}
+	if err := store.SetIntentState(probeID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	continuation := callWrite(t, ts.addIntent(), fmt.Sprintf(
+		`{"continuation_of":%d,"effort":"standard","summary":"continue one host","asset_ids":[%d]}`, probeID, serviceAsset))
+	if continuation.IsError {
+		t.Fatalf("continuation on the same host rejected: %s", continuation.Flatten())
+	}
+
+	twoHosts := fmt.Sprintf(`{"summary":"test two hosts","asset_ids":[%d,%d],"effort":"standard"}`, ipAsset, otherHost)
+	if res := callWrite(t, ts.addIntent(), twoHosts); !res.IsError || !strings.Contains(res.Flatten(), `effort="probe"`) {
+		t.Fatalf("two-host intent accepted: %s", res.Flatten())
+	}
+}
+
 // 只给 continuation_of 与 objective 时，add_intent 自动合成可读摘要；全新方向
 // 省略 summary 仍然被拒绝。
 func TestAddIntentContinuationSynthesizesSummary(t *testing.T) {
@@ -996,5 +1135,115 @@ func TestRecordFactRemindsUnledgeredFindingProgress(t *testing.T) {
 	after := callWrite(t, tool, `{"summary":"another validated weakness","progress_event":"finding_written"}`)
 	if after.IsError || strings.Contains(after.Flatten(), "report_finding") {
 		t.Fatalf("ledgered run still reminded report_finding: %s", after.Flatten())
+	}
+}
+
+// 纯批量调用不要求顶层 summary；带实证的 objective_milestone 也要提醒补登漏洞。
+func TestRecordFactBatchWithoutTopLevelSummary(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("batch record fact", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "worker")
+	ts.SetTaskID(task.ID)
+	intentID, err := ts.addOneIntent(intentItem{Summary: "collect observations"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetOwnerNode(intentID)
+	if _, err := store.AppendActivity(db.Activity{
+		NodeID: &intentID, Worker: "worker", Kind: "tool_result", Tool: "Bash",
+		Summary: "curl -i /admin -> 200 with admin console",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tool := ts.recordFact()
+
+	batchJSON := fmt.Sprintf(
+		`{"intent_id":%d,"facts":[{"summary":"观察一：管理后台可直接访问"},{"summary":"观察二：接口未校验会话"}]}`, intentID)
+	if err := actool.ValidateInput(tool.InputSchema(), []byte(batchJSON)); err != nil {
+		t.Fatalf("批量 facts 未通过 SDK Schema 校验: %v", err)
+	}
+	batch := callWrite(t, tool, batchJSON)
+	if batch.IsError {
+		t.Fatalf("batch facts without top-level summary rejected: %s", batch.Flatten())
+	}
+	var out struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := json.Unmarshal([]byte(batch.Flatten()), &out); err != nil {
+		t.Fatalf("batch result: %v %s", err, batch.Flatten())
+	}
+	if len(out.IDs) != 2 || out.IDs[0] <= 0 || out.IDs[1] <= 0 {
+		t.Fatalf("batch ids=%v want two recorded facts", out.IDs)
+	}
+
+	empty := callWrite(t, tool, `{"facts":[]}`)
+	if !empty.IsError || !strings.Contains(empty.Flatten(), "facts 不能为空") {
+		t.Fatalf("empty facts array accepted: isError=%v %s", empty.IsError, empty.Flatten())
+	}
+
+	milestone := callWrite(t, tool, `{"summary":"取得数据库管理员权限","progress_event":"objective_milestone","evidence":"whoami 返回 dba"}`)
+	if milestone.IsError || !strings.Contains(milestone.Flatten(), "report_finding") {
+		t.Fatalf("objective_milestone did not remind report_finding: %s", milestone.Flatten())
+	}
+}
+
+// paused 意图明确返回未运行与挂起标记；stopped 意图把终止原因透出给调用方。
+func TestWorkerOutputAndTraceExposePausedAndTerminalReason(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("worker state exposure", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+
+	pausedID, err := store.AddIntent(map[string]any{"summary": "blocked on SMS MFA"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(pausedID, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	var output map[string]any
+	res := callWrite(t, ts.getWorkerOutput(), fmt.Sprintf(`{"intent_id":%d}`, pausedID))
+	if err := json.Unmarshal([]byte(res.Flatten()), &output); err != nil {
+		t.Fatalf("paused output: %v %s", err, res.Flatten())
+	}
+	if running, _ := output["running"].(bool); running {
+		t.Fatalf("paused intent reported running: %s", res.Flatten())
+	}
+	if paused, _ := output["paused"].(bool); !paused {
+		t.Fatalf("paused intent missing paused flag: %s", res.Flatten())
+	}
+
+	stoppedID, err := store.AddIntent(map[string]any{"summary": "watchdog terminated work"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := store.CompareAndSetIntentStateWithReason(stoppedID, "open", "stopped", "watchdog loop")
+	if err != nil || !ok {
+		t.Fatalf("set stopped: %v ok=%v", err, ok)
+	}
+	for name, tool := range map[string]actool.CoreTool{
+		"output": ts.getWorkerOutput(),
+		"trace":  ts.getWorkerTrace(),
+	} {
+		res := callWrite(t, tool, fmt.Sprintf(`{"intent_id":%d}`, stoppedID))
+		var body map[string]any
+		if err := json.Unmarshal([]byte(res.Flatten()), &body); err != nil {
+			t.Fatalf("%s: %v %s", name, err, res.Flatten())
+		}
+		if reason, _ := body["terminal_reason"].(string); reason != "watchdog loop" {
+			t.Fatalf("%s terminal_reason=%q want watchdog loop: %s", name, reason, res.Flatten())
+		}
 	}
 }

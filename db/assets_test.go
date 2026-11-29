@@ -335,6 +335,25 @@ func TestUpsertHTTPService(t *testing.T) {
 	}
 }
 
+// 协议默认端口不参与资产身份:显式 :80 与省略端口的同一 HTTP 服务必须归并到同一条记录。
+func TestUpsertHTTPServiceDefaultPortDedup(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	defer d.Exec(`DELETE FROM assets WHERE url IN ('http://10.0.161.106', 'http://10.0.161.106:80')`)
+
+	id1, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://10.0.161.106:80"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://10.0.161.106"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id1 == 0 || id2 != id1 {
+		t.Fatalf("default port dedup failed: explicit=%d implicit=%d", id1, id2)
+	}
+}
+
 func TestUpsertHTTPServiceAuthAppend(t *testing.T) {
 	d, av2, _ := testSetup(t)
 	defer d.Close()
@@ -891,6 +910,10 @@ func TestNormalizeURL(t *testing.T) {
 		{"HTTPS://Example.COM/path", "https://example.com/path"},
 		{"http://example.com/", "http://example.com"},
 		{"http://example.com/page", "http://example.com/page"},
+		{"HTTP://10.0.161.106:80/", "http://10.0.161.106"},
+		{"https://Example.COM:443/api?a=1", "https://example.com/api?a=1"},
+		{"http://10.0.161.106:8080/", "http://10.0.161.106:8080"},
+		{"http://[::1]:80/", "http://[::1]"},
 	}
 	for _, tc := range tests {
 		got := normalizeURL(tc.raw)

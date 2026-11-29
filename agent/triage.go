@@ -199,17 +199,227 @@ func ExtractEvidenceAnchors(evidence string) []string {
 		if line == "" {
 			continue
 		}
-		// The whole line keeps the structured-short relaxation for compatibility;
-		// inline fragments below are held to the strict length bar.
-		appendEvidenceAnchor(&out, seen, line, true)
-		for _, span := range extractInlineBacktickSpans(line) {
-			appendEvidenceAnchor(&out, seen, span, false)
+		// 箭头左侧是命令与请求输入，启动命令前缀的整行同样属于请求；只有不存在
+		// 箭头且不是命令行时，整行才可能是真实回显。
+		arrowSpans := extractArrowResponseSpans(line)
+		isCmd := hasCommandPrefix(strings.ToLower(line))
+		if len(arrowSpans) == 0 && !isCmd {
+			// The whole line keeps the structured-short relaxation for compatibility;
+			// inline fragments below are held to the strict length bar.
+			appendEvidenceAnchor(&out, seen, line, true)
+			for _, span := range extractInlineBacktickSpans(line) {
+				appendEvidenceAnchor(&out, seen, span, false)
+			}
+			appendBalancedJSONAnchors(&out, seen, line)
+			// 叙述行里用英文双引号包裹的机器回显单独抽取；JSON 对象内部的键值由平衡
+			// 片段负责，这里跳过大括号内的引号，避免将单个字段提取为误配锚点。
+			for _, span := range extractInlineDoubleQuotedSpans(line) {
+				appendDoubleQuotedAnchorParts(&out, seen, span)
+			}
 		}
-		for _, span := range extractBalancedJSONSpans(line) {
-			appendEvidenceAnchor(&out, seen, span, false)
+		// 命令与回显写在同一行时，箭头右侧才是真实响应。右侧整体保留结构化短串
+		// 放宽，响应正文引导词之后的取值单独提取，避免 "HTTP 200 body:" 前缀让
+		// 正文无法在截断的回显中命中。
+		for _, rhs := range arrowSpans {
+			// 箭头右侧若本身是拒绝响应，说明该行是对照组；同一行的“成功”描述
+			// 不能借真实 401/403/404 对照回显获得佐证。
+			if isHTTPRefusalResponse(rhs) {
+				continue
+			}
+			appendEvidenceAnchor(&out, seen, rhs, true)
+			if body := stripResponseBodyLabel(rhs); body != "" {
+				appendEvidenceAnchor(&out, seen, body, true)
+			}
+			appendBalancedJSONAnchors(&out, seen, rhs)
+			for _, span := range extractInlineDoubleQuotedSpans(rhs) {
+				appendDoubleQuotedAnchorParts(&out, seen, span)
+			}
 		}
 	}
 	return out
+}
+
+// appendBalancedJSONAnchors 把一行里每个平衡 JSON 片段送入准入判断。对于包含
+// 多个键的对象，额外送入去掉末尾右花括号、保留字段分隔逗号的同一段文本：报告
+// 只节选前面的字段时，该前缀仍然能在更长的真实响应中按子串命中，末尾逗号要求
+// 匹配发生在完整字段结束处，不会把数值 1 命中到 100 或把 "guest" 命中到
+// "guest_admin"。
+func appendBalancedJSONAnchors(out *[]string, seen map[string]bool, line string) {
+	for _, span := range extractBalancedJSONSpans(line) {
+		appendEvidenceAnchor(out, seen, span, false)
+		if !strings.HasPrefix(span, "{") || !strings.HasSuffix(span, "}") {
+			continue
+		}
+		if body, ok := trimJSONOmissionMarker(span); ok {
+			prefix := strings.TrimRight(body, " \t") + ","
+			if utf8.RuneCountInString(prefix) >= 22 && strings.Contains(prefix, `":`) {
+				appendEvidenceAnchor(out, seen, prefix, false)
+			}
+			continue
+		}
+		if utf8.RuneCountInString(span) < 22 || strings.Count(span, `":`) < 2 {
+			continue
+		}
+		prefix := strings.TrimRight(span[:len(span)-1], " \t") + ","
+		appendEvidenceAnchor(out, seen, prefix, false)
+	}
+}
+
+// trimJSONOmissionMarker 去掉模型手写在对象末尾的省略标记（如 ,...}、, ...}、
+// ,…}），返回可补上字段分隔逗号的键值部分。
+func trimJSONOmissionMarker(span string) (string, bool) {
+	if !strings.HasSuffix(span, "}") {
+		return "", false
+	}
+	inner := strings.TrimRight(span[:len(span)-1], " \t")
+	for _, marker := range []string{",...", ", ...", ",…"} {
+		if strings.HasSuffix(inner, marker) {
+			return strings.TrimRight(inner[:len(inner)-len(marker)], " \t"), true
+		}
+	}
+	return "", false
+}
+
+// asciiLower lowercases only 'A'..'Z'. The result is byte-for-byte the same
+// length as s, so a position found in the lowered text indexes s safely.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// isHTTPRefusalResponse reports whether an arrow-right response starts with an
+// explicit 3xx/4xx/5xx status line or a refusal status code. Such a span is a
+// control-group echo and must never corroborate a success claim.
+func isHTTPRefusalResponse(rhs string) bool {
+	lowered := asciiLower(strings.TrimSpace(rhs))
+	for _, prefix := range []string{
+		"http/1.1 3", "http/1.1 4", "http/1.1 5",
+		"http/1.0 3", "http/1.0 4", "http/1.0 5",
+		"http/2 3", "http/2 4", "http/2 5",
+		"http 3", "http 4", "http 5",
+		"401 ", "401,", "401:", "403 ", "403,", "403:", "404 ", "404,", "404:",
+		"407 ", "429 ", "500 ", "502 ", "503 ",
+	} {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripResponseBodyLabel 返回箭头右侧响应里显式正文引导词之后的取值。独立的
+// URL 与通用 HTTP 头属于请求或包装信息，只有明确标注为正文的片段才继续参与
+// 准入判断。URL 里的端口冒号与头的值冒号都不再被当作正文分隔符。
+func stripResponseBodyLabel(rhs string) string {
+	trimmed := strings.TrimSpace(rhs)
+	if trimmed == "" || isBareURL(trimmed) {
+		return ""
+	}
+	// 只做 ASCII 小写转换：多字节字符经 ToLower 改变字节长度后，下面的
+	// 切片使用 lowered 的下标裁剪 trimmed 会错位。
+	lowered := asciiLower(trimmed)
+	if strings.HasPrefix(lowered, "http 2") {
+		if idx := strings.Index(lowered, " body:"); idx >= 0 {
+			return strings.TrimSpace(trimmed[idx+len(" body:"):])
+		}
+	}
+	if hasGenericHTTPHeader(lowered) {
+		return ""
+	}
+	for _, label := range []string{"http 200 body:", "http 201 body:", "http 200 ok body:", "body:", "response:", "output:"} {
+		if strings.HasPrefix(lowered, label) {
+			return strings.TrimSpace(trimmed[len(label):])
+		}
+	}
+	return ""
+}
+
+// appendDoubleQuotedAnchorParts 处理双引号内的机器回显。整段先参与准入判断；
+// 片段里带有字面量 \n、... 或 … 时，说明模型把多段回显压缩到一处，按这些
+// 分隔符切分后逐段送入，让被省略号连接的真实输出仍能命中。
+func appendDoubleQuotedAnchorParts(out *[]string, seen map[string]bool, span string) {
+	appendEvidenceAnchor(out, seen, span, false)
+	if !strings.Contains(span, `\n`) && !strings.Contains(span, "...") && !strings.Contains(span, "…") {
+		return
+	}
+	splitter := strings.NewReplacer(`\n`, "\x00", "...", "\x00", "…", "\x00")
+	for _, part := range strings.Split(splitter.Replace(span), "\x00") {
+		appendEvidenceAnchor(out, seen, part, false)
+	}
+}
+
+// evidenceArrowSeparators 是单行里常见的“命令 -> 响应”分隔符。
+var evidenceArrowSeparators = []string{" -> ", " => ", " → "}
+
+// extractArrowResponseSpans 返回一行中每个箭头标记右侧的文本，因此
+// “curl ... -> HTTP 200 body: k=v -> trailing”会同时得到两段右侧内容。
+func extractArrowResponseSpans(line string) []string {
+	var spans []string
+	for _, sep := range evidenceArrowSeparators {
+		for from := 0; ; {
+			idx := strings.Index(line[from:], sep)
+			if idx < 0 {
+				break
+			}
+			pos := from + idx
+			if rhs := strings.TrimSpace(line[pos+len(sep):]); rhs != "" {
+				spans = append(spans, rhs)
+			}
+			from = pos + len(sep)
+		}
+	}
+	return spans
+}
+
+// extractInlineDoubleQuotedSpans 返回一行中英文双引号内部的文本，并正确处理反斜杠
+// 转义。位于花括号或方括号内部的引号交给平衡 JSON 提取处理：嵌套深度大于零时不
+// 记录该片段，避免把 JSON 对象里的单个字段值误当成独立证据。
+func extractInlineDoubleQuotedSpans(line string) []string {
+	var spans []string
+	depth := 0
+	inString := false
+	escaped := false
+	start := -1
+	for i := range len(line) {
+		c := line[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				if depth == 0 && start >= 0 {
+					spans = append(spans, line[start:i])
+				}
+				inString = false
+				start = -1
+			}
+			continue
+		}
+		switch c {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case '"':
+			inString = true
+			if depth == 0 {
+				start = i + 1
+			}
+		}
+	}
+	return spans
 }
 
 // appendEvidenceAnchor applies the shared admission rules to one candidate: length
@@ -226,7 +436,7 @@ func appendEvidenceAnchor(out *[]string, seen map[string]bool, candidate string,
 		}
 	}
 	lowered := strings.ToLower(candidate)
-	if hasCommandPrefix(lowered) || hasGenericHTTPHeader(lowered) || !hasASCIIData(candidate) {
+	if hasCommandPrefix(lowered) || hasGenericHTTPHeader(lowered) || isBareURL(candidate) || isBarePath(candidate) || !hasASCIIData(candidate) {
 		return
 	}
 	if n > 200 {
@@ -374,13 +584,35 @@ func hasCommandPrefix(lowered string) bool {
 	return false
 }
 
+// isBareURL reports whether s is a standalone request URL. Such a URL is the
+// request input, never the response, so it must not become an evidence anchor even
+// when a command quoted it and the real output echoed it back in a 404 line.
+func isBareURL(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	return !strings.ContainsAny(lower, " \t")
+}
+
 func hasGenericHTTPHeader(lowered string) bool {
-	for _, prefix := range []string{"http/1.", "http/2", "date:", "server:", "content-type:", "content-length:", "connection:", "transfer-encoding:", "cache-control:"} {
+	for _, prefix := range []string{"http/1.", "http/2", "http ", "date:", "server:", "content-type:", "content-length:", "connection:", "transfer-encoding:", "cache-control:", "url:", "location:", "redirect_location:", "elapsed_ms:", "response_headers:", "cookies_saved:", "artifact_path:", "set-cookie:", "www-authenticate:", "x-powered-by:"} {
 		if strings.HasPrefix(lowered, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// isBarePath reports whether s is a standalone interface path. Such a path is
+// request input quoted by the model, never a response body, so it must not become
+// an anchor even when a 404 line echoed the same URL back.
+func isBarePath(s string) bool {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "../") && !strings.HasPrefix(s, "./") {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t:={\"'<>")
 }
 
 // hasASCIIData reports whether a line carries a machine-checkable ASCII signal:
@@ -438,8 +670,8 @@ func MatchEvidenceInOutputs(vulnClass, summary, evidence string, outputs []strin
 	if len(corpus) == 0 {
 		return false, ""
 	}
+	var matched []string
 	best := ""
-	hits := 0
 	for _, anchor := range anchors {
 		found := false
 		for _, out := range corpus {
@@ -451,13 +683,31 @@ func MatchEvidenceInOutputs(vulnClass, summary, evidence string, outputs []strin
 		if !found {
 			continue
 		}
-		hits++
+		matched = append(matched, anchor)
 		if utf8.RuneCountInString(anchor) > utf8.RuneCountInString(best) {
 			best = anchor
 		}
 	}
-	if hits == 0 {
+	if len(matched) == 0 {
 		return false, ""
+	}
+	// A shorter anchor that is a substring of a longer matched anchor is the same
+	// evidence, not a second independent hit: an arrow response and its colon
+	// suffix would otherwise count twice and clear the two-anchor bar alone.
+	hits := 0
+	for i, anchor := range matched {
+		nested := false
+		for j, other := range matched {
+			if i != j && utf8.RuneCountInString(other) > utf8.RuneCountInString(anchor) &&
+				strings.Contains(other, anchor) {
+				nested = true
+				break
+			}
+		}
+		if nested {
+			continue
+		}
+		hits++
 	}
 	if utf8.RuneCountInString(best) >= 20 || hits >= 2 {
 		return true, best

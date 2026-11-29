@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -104,5 +105,67 @@ func TestReportFindingAtomicContract(t *testing.T) {
 	}
 	if notices != 1 {
 		t.Fatal("failed tool triggered reporter")
+	}
+}
+
+// 缺省 name 时从摘要合成标题；不存在的 asset_id 在写库前就被拒绝，避免外键
+// 异常吞掉整条漏洞；list_findings 透出自动分诊的真实状态。
+func TestReportFindingDerivesTitleAndListsTriageState(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("finding title", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts := NewToolSet(nil, "worker")
+	ts.ts = d.Exploration(task.ExplorationID)
+	ts.taskID = task.ID
+	ts.worker = "worker"
+
+	res := callWrite(t, ts.addFinding(), `{"vulnclass":"TEST","severity":"high","summary":"登录接口存在 SQL 注入可读取管理员凭据","evidence":"sqlmap 证明 id 参数可注入，返回了数据库版本与当前用户"}`)
+	if res.IsError {
+		t.Fatalf("report without name rejected: %s", res.Flatten())
+	}
+	lines := strings.SplitN(res.Flatten(), "\n", 2)
+	if len(lines) != 2 {
+		t.Fatalf("unexpected report shape: %s", res.Flatten())
+	}
+	var recorded db.RecordedFinding
+	if err := json.Unmarshal([]byte(lines[1]), &recorded); err != nil {
+		t.Fatal(err)
+	}
+	finding, err := d.GetFinding(recorded.FindingID)
+	if err != nil || finding == nil {
+		t.Fatalf("finding %d: %+v err=%v", recorded.FindingID, finding, err)
+	}
+	if !strings.Contains(finding.Name, "SQL 注入") || !strings.Contains(finding.Name, "管理员凭据") {
+		t.Fatalf("derived title=%q, want it synthesized from the summary", finding.Name)
+	}
+
+	listRes := callWrite(t, ts.listFindings(), `{}`)
+	var listed []map[string]any
+	if err := json.Unmarshal([]byte(listRes.Flatten()), &listed); err != nil {
+		t.Fatalf("list_findings output: %v %s", err, listRes.Flatten())
+	}
+	found := false
+	for _, item := range listed {
+		if fmt.Sprint(item["finding_id"]) != strconv.FormatInt(recorded.FindingID, 10) {
+			continue
+		}
+		found = true
+		if state, _ := item["triage_state"].(string); state != TriageVerifying {
+			t.Fatalf("list_findings triage_state=%q want %q", state, TriageVerifying)
+		}
+	}
+	if !found {
+		t.Fatalf("finding %d missing from list_findings: %s", recorded.FindingID, listRes.Flatten())
+	}
+
+	as := d.Assets()
+	ts.SetAssetStore(as, d.Companies())
+	bad := callWrite(t, ts.addFinding(), `{"vulnclass":"TEST","severity":"low","summary":"unknown asset report","evidence":"fixture output","asset_ids":[987654321]}`)
+	if !bad.IsError || !strings.Contains(bad.Flatten(), "不存在于资产表") {
+		t.Fatalf("unknown asset_id accepted: %s", bad.Flatten())
 	}
 }

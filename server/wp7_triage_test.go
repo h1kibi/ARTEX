@@ -176,6 +176,23 @@ func findingFixture(t *testing.T, name string) (*Server, *db.RecordedFinding, in
 		t.Fatal(err)
 	}
 	if recorded.FindingID == recorded.NodeID {
+		// The two id spaces are independent sequences, so earlier tests in this
+		// package can leave them at the same value. Drop the colliding rows,
+		// advance the node sequence once, and re-record so both ids differ
+		// regardless of execution order.
+		_, _ = m.pg.Exec("DELETE FROM findings WHERE id=$1", recorded.FindingID)
+		_, _ = m.pg.Exec("DELETE FROM exploration_nodes WHERE id=$1", recorded.NodeID)
+		_, _ = m.pg.Exec("SELECT nextval('exploration_nodes_id_seq')")
+		recorded, err = m.pg.Exploration(task.ExpID).RecordFinding(context.Background(), db.RecordFindingInput{
+			TaskID: taskID, ExplorationID: task.ExpID, Worker: "test",
+			VulnClass: "TEST", Name: "Evidence API", Severity: "low",
+			Summary: "bound evidence", Evidence: "curl -i http://10.0.0.5/admin -> 200 with admin menu",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if recorded.FindingID == recorded.NodeID {
 		t.Fatalf("fixture ids collide (%d); the test would not prove the fallback", recorded.FindingID)
 	}
 	// The two id spaces are independent sequences, so another task's row may share

@@ -2283,6 +2283,14 @@ func (t *Task) NotifyWatchdogTerminated(ev agent.TriggerEvent) {
 	t.Notify()
 }
 
+// HasPendingTriggers reports whether any worker/human trigger event is waiting
+// to be consumed by the next planning round.
+func (t *Task) HasPendingTriggers() bool {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	return len(t.pendingTriggers) > 0
+}
+
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.trigMu.Lock()

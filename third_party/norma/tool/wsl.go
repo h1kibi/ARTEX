@@ -40,6 +40,7 @@ var wslPassEnv = []string{
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 	"NODE_USE_ENV_PROXY",
 	"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+	"PYTHONUTF8", "PYTHONIOENCODING",
 }
 
 // wslPathVars are the variables whose value is a filesystem path, so a drive

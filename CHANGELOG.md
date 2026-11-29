@@ -6,6 +6,20 @@
 
 #### 新增的功能
 
+- **录制代理明文 HTTP 独立连接池**：`traffic/traffic.go` 在 `sink.Requestheaders` 中对放行的明文 HTTP 请求启用 `UseSeparateClient`，
+  由标准连接池按目标主机独立管理上游连接，消除单条客户端代理长连接跨多个内网主机请求时的响应串流。
+- **本机编码与非流量漏洞证据核验增强**：`third_party/norma/tool/task.go` 为 Windows PowerShell 只读命令配置默认 UTF-8 解码，
+  `agent/bashenv.go` 注入 `PYTHONUTF8=1`；`server/finding_triage.go` 支持 `UTF-16LE/BE` 与 `UTF-8 BOM` 产物解码、将工具输出核验窗口扩至
+  `100` 步并自动扫描意图目录下的 `http-*.body` 响应快照；`agent/triage.go` 支持单行箭头右侧响应提取、双引号机器回显提取、
+  多键 JSON 前缀匹配及纯请求 URL 过滤与嵌套子串去重。
+- **资产默认端口归一与按主机单目标约束**：`db/assets.go` 的 `normalizeURL` 剥离 `http:80` 与 `https:443` 默认端口；`agent/tools.go`
+  的 `add_intent` 改为按归属目标主机（IP 或域名）数量判定单目标利用约束，放行同一主机关联的多层次资产接续。
+- **图工具入参兼容、人工挂起路线透出与满载心跳抑制**：`record_fact` 移除顶层 `"summary"` Schema 必填限制以兼容纯批量写入，
+  并将带证据的 `objective_milestone` / `privilege_change` 纳入漏洞补登提醒；`report_finding` 支持缺省标题自动合成与
+  `asset_ids` 存在性预检，`list_findings` 透出 `triage_state`；`normalizeArtifactPath` 支持同任务跨意图相对路径归一；
+  `ParseWatchdogReport` 自动补全缺省唯一动作；`get_worker_output`、`get_worker_trace`、`plannerOverviewData` 与 `renderTriggers`
+  补齐 `terminal_reason`、`paused` 路线卡点及新事实/检查点内联摘要，`server/engine.go` 在开启 Watchdog 且槽位与前沿满载时
+  跳过空转心跳规划轮。
 - **回合边界消息排空与看护分级投递**：`third_party/norma/harness` 新增 `TurnMessageDrainer` 接口与 `QueryInput.DrainPending`，
   在工具结果、`Result.Extra` 与后台任务通知入列后立即排空待发提醒，消除长命令运行期间到达提示时的额外推理空耗；
   `server/engine.go` 按消息来源与工具耗时风险分级：图谱写回工具对全部来源放行，`watchdog` 压力提示对 `Write`、`Edit`、

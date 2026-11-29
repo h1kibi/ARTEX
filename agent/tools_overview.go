@@ -108,6 +108,23 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf, t.yieldClass)
 	all, _ := t.ts.ListByKind(db.KindIntent, 300)
+	// 窗口外的 paused 意图也必须参与路线汇总：ListByKind 只回最新 300 条，
+	// 长任务里更早挂起的路线会掉出窗口，路线就会漏掉 paused_intent_id 与活跃计数。
+	pausedIntents, _ := t.ts.ListPausedIntents()
+	routeIntents := all
+	if len(pausedIntents) > 0 {
+		seenIntent := make(map[int64]bool, len(all))
+		for _, n := range all {
+			seenIntent[n.ID] = true
+		}
+		routeIntents = make([]*db.Node, 0, len(all)+len(pausedIntents))
+		routeIntents = append(routeIntents, all...)
+		for _, n := range pausedIntents {
+			if !seenIntent[n.ID] {
+				routeIntents = append(routeIntents, n)
+			}
+		}
+	}
 	var running, recentDone []*db.Node
 	for _, n := range all {
 		switch n.State {
@@ -169,7 +186,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["facts"] = len(infoFacts)          // 探索事实/结论数（含否定结论，不含 checkpoint）
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
-	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
+	// 每条只留 {id, summary, triage_state, from_intent?}：from_intent 是产生本漏洞的意图，
+	// triage_state 是当前核验状态（过期确认降级为 verifying）。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
 	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
@@ -179,7 +197,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
-		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
+		m := map[string]any{"id": n.ID, "summary": fp["summary"], "triage_state": effectiveFindingTriageState(n, fp)}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
@@ -255,9 +273,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		assets     []int64
 		effort     string
 		checkpoint *db.Node
+		// pausedIntentID 是该路线里等待人工介入的意图；pausedReason 取自它写下的
+		// need_human 事实摘要，规划者据此避开同一受阻点。
+		pausedIntentID int64
+		pausedReason   string
 	}
 	routeMap := map[int64]*routeAgg{}
-	for _, n := range all {
+	for _, n := range routeIntents {
 		r := db.ParseIntentRoute(n)
 		if r.RouteID <= 0 {
 			continue
@@ -270,6 +292,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		agg.intents++
 		if n.State == "open" || n.State == "running" || n.State == "paused" {
 			agg.active++
+		}
+		if n.State == "paused" && agg.pausedIntentID == 0 {
+			agg.pausedIntentID = n.ID
 		}
 		if agg.phase == "" {
 			agg.phase = r.PathPhase
@@ -320,6 +345,29 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				candidates = append(candidates, compactCandidate(n, p))
 			}
 		}
+		if ft == db.FactTypeCheckpoint {
+			continue
+		}
+		// need_human 事实记录了人工介入的具体卡点，挂回所属路线，让规划者看到
+		// 路线为何暂停以及需要人做什么。
+		if p := db.ParseFactPayload(n.Payload); p.NeedHuman && p.RouteID > 0 {
+			if agg := routeMap[p.RouteID]; agg != nil && agg.pausedReason == "" {
+				agg.pausedReason = fmt.Sprintf("%v", truncRunesValue(p.Summary, 140))
+			}
+		}
+	}
+	// need_human 事实同样受 1000 条事实窗口限制；长任务里卡点原因可能已经滚出
+	// 窗口，直接查全量 need_human 事实兜底（按 id DESC，首条即最新原因）。
+	if needHumanFacts, err := t.ts.ListNeedHumanFacts(); err == nil {
+		for _, n := range needHumanFacts {
+			p := db.ParseFactPayload(n.Payload)
+			if !p.NeedHuman || p.RouteID <= 0 {
+				continue
+			}
+			if agg := routeMap[p.RouteID]; agg != nil && agg.pausedReason == "" {
+				agg.pausedReason = fmt.Sprintf("%v", truncRunesValue(p.Summary, 140))
+			}
+		}
 	}
 	// 路线自治健康度：连续跑干次数 / 总棒数 / 是否有人工介入。规划者据此决定续派还是换线
 	// （而非靠 yield_count 的笼统数字）。budget/budget_used 仍保留为历史统计，不再参与任何
@@ -356,6 +404,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		if agg.effort != "" {
 			m["effort"] = agg.effort
+		}
+		// 只有确实存在挂起意图时才附带这两个字段，无挂起路线不多占字节。
+		if agg.pausedIntentID > 0 {
+			m["paused_intent_id"] = agg.pausedIntentID
+			if agg.pausedReason != "" {
+				m["paused_reason"] = agg.pausedReason
+			}
 		}
 		routes = append(routes, m)
 	}
@@ -607,6 +662,12 @@ func compactPlannerRoutes(routes []map[string]any) []map[string]any {
 				m["last_checkpoint_id"] = id
 			}
 			m["last_summary"] = truncRunesValue(cp["summary"], 160)
+		}
+		if id, ok := r["paused_intent_id"].(int64); ok && id > 0 {
+			m["paused_intent_id"] = id
+			if reason, ok := r["paused_reason"].(string); ok && reason != "" {
+				m["paused_reason"] = reason
+			}
 		}
 		out = append(out, m)
 	}

@@ -383,6 +383,11 @@ func ValidateArtifactPath(raw string) (string, error) {
 	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || (len(p) >= 2 && p[1] == ':') {
 		return "", fmt.Errorf("artifact 引用 %q 必须使用工作目录内的相对路径", raw)
 	}
+	// A colon also addresses an NTFS alternate data stream (file.txt:stream) and
+	// is never valid in a relative artifact path on any supported platform.
+	if strings.ContainsRune(p, ':') {
+		return "", fmt.Errorf("artifact 引用 %q 必须使用工作目录内的相对路径且不能包含冒号", raw)
+	}
 	p = strings.ReplaceAll(p, "\\", "/")
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
