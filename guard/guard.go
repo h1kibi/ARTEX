@@ -275,6 +275,14 @@ func (g *Guard) record(tool, action, reason, cmd string) {
 	}
 }
 
+// RecordAudit appends an external security event to the audit log.
+func (g *Guard) RecordAudit(tool, action, reason, cmd string) {
+	if g == nil {
+		return
+	}
+	g.record(tool, action, reason, cmd)
+}
+
 // Audit returns a snapshot of recent gated calls (most recent last).
 func (g *Guard) Audit() []AuditEntry {
 	g.mu.Lock()

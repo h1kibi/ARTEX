@@ -428,3 +428,32 @@ func TestAddIntentCountsVirtualHostsOnSharedIP(t *testing.T) {
 		t.Fatalf("虚拟主机被误判为单目标而放行：%s", res.Flatten())
 	}
 }
+
+// 同族指纹忽略通用协议与反向代理；只有可区分的组件、favicon 或标题才跨主机匹配。
+func TestVariantFingerprintIgnoresGenericServers(t *testing.T) {
+	nginxOnly := &db.Asset{ServiceName: "http", Technologies: []string{"nginx/1.25", "OpenResty"}, PageTitle: "Welcome to nginx!"}
+	if fp := variantFingerprint(nginxOnly); fp != "" {
+		t.Fatalf("generic server stack produced fingerprint %q", fp)
+	}
+
+	faviconA := &db.Asset{FaviconMMH3: "123456", Technologies: []string{"nginx"}}
+	faviconB := &db.Asset{FaviconMMH3: "123456", Technologies: []string{"Apache"}}
+	if a, b := variantFingerprint(faviconA), variantFingerprint(faviconB); a == "" || a != b {
+		t.Fatalf("favicon fingerprint mismatch: %q vs %q", a, b)
+	}
+
+	app := &db.Asset{Technologies: []string{"nginx", "Vue"}, PageTitle: "OA 系统"}
+	other := &db.Asset{Technologies: []string{"Vue", "nginx/1.18"}}
+	if a, b := variantFingerprint(app), variantFingerprint(other); a != b || !strings.Contains(a, "vue") {
+		t.Fatalf("distinctive technology fingerprint mismatch: %q vs %q", a, b)
+	}
+
+	genericTitle := &db.Asset{PageTitle: "404 Not Found"}
+	if fp := variantFingerprint(genericTitle); fp != "" {
+		t.Fatalf("generic title produced fingerprint %q", fp)
+	}
+	serviceOnly := &db.Asset{ServiceName: "https"}
+	if fp := variantFingerprint(serviceOnly); fp != "" {
+		t.Fatalf("service name fallback produced fingerprint %q", fp)
+	}
+}

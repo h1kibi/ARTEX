@@ -19,6 +19,28 @@ type Input struct {
 	GeneratedAt time.Time
 	AssetCounts map[string]int
 	Findings    []*db.Node
+	// GoalStatus is the goal completion state reported by the API:
+	// not_applicable / met / partial / unmet.
+	GoalStatus string
+	// FinishReason is the actual end reason: completed / timeout /
+	// budget_exhausted / user_stopped / manual_finish / failed, empty when unknown.
+	FinishReason string
+}
+
+var goalStatusLabels = map[string]string{
+	"not_applicable": "不适用（无目标节点）",
+	"met":            "全部达成",
+	"partial":        "部分达成",
+	"unmet":          "未达成",
+}
+
+var finishReasonLabels = map[string]string{
+	"completed":        "目标经证据证明达成",
+	"timeout":          "墙钟时限到期",
+	"budget_exhausted": "轮次或预算耗尽",
+	"user_stopped":     "人工停止",
+	"manual_finish":    "人工收尾（目标未经证明）",
+	"failed":           "执行故障",
 }
 
 type findingView struct {
@@ -50,7 +72,20 @@ func Markdown(in Input) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
 	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
-	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(&b, "- **生成时间**：%s\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
+	goalStatus := nz(in.GoalStatus, "unknown")
+	if label := goalStatusLabels[in.GoalStatus]; label != "" {
+		goalStatus = label
+	}
+	fmt.Fprintf(&b, "- **目标达成状态**：%s\n", goalStatus)
+	if in.FinishReason != "" {
+		reason := finishReasonLabels[in.FinishReason]
+		if reason == "" {
+			reason = in.FinishReason
+		}
+		fmt.Fprintf(&b, "- **任务结束原因**：%s\n", reason)
+	}
+	b.WriteString("\n")
 
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")

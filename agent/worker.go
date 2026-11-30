@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/pivot"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -53,6 +57,76 @@ type WebSearchOpts struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
+}
+
+// TaskRuntimeServices carries server-managed runtime subsystems for one task run.
+type TaskRuntimeServices struct {
+	Pivots         *pivot.Manager
+	Credentials    CredentialService
+	Footholds      FootholdStore
+	Egress         *egress.Guard
+	AuthLimiter    *egress.AuthLimiter
+	RawTraffic     RawTrafficRecorder
+	Listeners      *ListenerManager
+	BudgetProgress func(context.Context) (spent, total float64)
+	OnHTTPResponse func(u *url.URL, status int, hdr http.Header, body []byte)
+	OnHTTPExfil    func(feature, targetURL string)
+}
+
+type taskRuntimeKey struct{}
+
+// TaskRuntimeFor resolves server-owned runtime services for taskID when none
+// were attached directly to ctx.
+var TaskRuntimeFor func(ctx context.Context, taskID int64) TaskRuntimeServices
+
+// WithTaskRuntime binds explicit task runtime services onto ctx.
+func WithTaskRuntime(ctx context.Context, svc TaskRuntimeServices) context.Context {
+	return context.WithValue(ctx, taskRuntimeKey{}, svc)
+}
+
+// TaskRuntimeFrom reads task runtime services from ctx or TaskRuntimeFor.
+func TaskRuntimeFrom(ctx context.Context, taskID int64) (TaskRuntimeServices, bool) {
+	if ctx != nil {
+		if svc, ok := ctx.Value(taskRuntimeKey{}).(TaskRuntimeServices); ok {
+			return svc, true
+		}
+	}
+	if TaskRuntimeFor != nil && taskID > 0 {
+		return TaskRuntimeFor(ctx, taskID), true
+	}
+	return TaskRuntimeServices{}, false
+}
+
+func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRuntimeServices, bool) {
+	svc, ok := TaskRuntimeFrom(ctx, taskID)
+	if !ok {
+		return TaskRuntimeServices{}, false
+	}
+	if svc.Pivots != nil {
+		t.SetPivotManager(svc.Pivots)
+	}
+	if svc.Credentials != nil {
+		t.SetCredentialService(svc.Credentials)
+	}
+	if svc.Footholds != nil {
+		t.SetFootholdStore(svc.Footholds)
+	}
+	if svc.Egress != nil {
+		t.SetEgressGuard(svc.Egress)
+	}
+	if svc.AuthLimiter != nil {
+		t.SetAuthLimiter(svc.AuthLimiter)
+	}
+	if svc.RawTraffic != nil {
+		t.SetRawTrafficRecorder(svc.RawTraffic)
+	}
+	if svc.Listeners != nil {
+		t.SetListenerManager(svc.Listeners)
+	}
+	if svc.BudgetProgress != nil {
+		t.SetBudgetProgress(svc.BudgetProgress)
+	}
+	return svc, true
 }
 
 type Worker struct {
@@ -633,6 +707,34 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 		}
 		credLines++
 	}
+	footholdLines := 0
+	for _, f := range t.footholdOverview(4) {
+		if footholdLines >= 4 {
+			break
+		}
+		assetID, _ := f["asset_id"].(int64)
+		pivotName, _ := f["pivot_name"].(string)
+		state, _ := f["state"].(string)
+		cidrs, _ := f["reachable_cidrs"].([]string)
+		if !appendLine("立足点 asset#" + strconv.FormatInt(assetID, 10) + " pivot=" + pivotName + " state=" + state + " 可达: " + strings.Join(cidrs, ",")) {
+			break
+		}
+		footholdLines++
+	}
+	for _, m := range t.credentialMatches() {
+		role, _ := m["role"].(string)
+		username, _ := m["username"].(string)
+		id, _ := m["credential_id"].(int64)
+		targets, _ := m["target_asset_ids"].([]int64)
+		parts := make([]string, 0, len(targets))
+		for _, id := range targets {
+			parts = append(parts, strconv.FormatInt(id, 10))
+		}
+		if !appendLine("同族待验凭据 credential#" + strconv.FormatInt(id, 10) + " role=" + role + " user=" + username + " 可试资产:" + strings.Join(parts, ",")) {
+			break
+		}
+	}
+	appendLine("登录面纪律：同一登录面最多 3 组默认口令；连续 2 次 401/403 立即停止并等待熔断结束。")
 	b.WriteString("\n如需检索其他资产或更早的线索，按需调用 node_detail 等只读工具；发现跨资产线索直接写入 record_fact，由规划者统一调度。")
 	return truncateUTF8Bytes(b.String(), 4096)
 }
@@ -686,6 +788,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetPeerOps(w.peerOps)
 	tsx.SetTaskID(taskID)
+	rtSvc, _ := tsx.applyTaskRuntime(ctx, taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -710,6 +813,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, ri)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	def = applyWorkerToolBM25(intent, tools, def)
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -726,6 +830,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		CACert:      w.proxyCACert,
 		CookieDir:   filepath.Join(taskDir, "cookies"),
 		ArtifactDir: runDir,
+		WorkDir:     w.workDir,
+		OnResponse:  rtSvc.OnHTTPResponse,
+		OnExfil:     rtSvc.OnHTTPExfil,
 	})
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer. The task's own
@@ -767,9 +874,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 有效压缩窗口钳到 96k(模型更小则取模型窗口),同时供内置压缩与 noa 使用——
 	// 否则 noa 会回退它自己的 200k 默认,把钳制完全旁路。
 	effWindow := workerEffectiveWindow(w.compactionWindow())
-	settle := wrapupSettlement("worker", []string{"Bash", "http_request"})
+	settle := wrapupSettlement("worker", []string{"Bash", "http_request", "python_exec"})
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash", "http_request"}, clamped)
+		settle = wrapupSettlementForTask("worker", []string{"Bash", "http_request", "python_exec"}, clamped)
 	}
 	// 并发安全红线：一个 *Worker 被多个 worker goroutine 共享，绝不能把 effort 的
 	// 轮数写回 w.maxTurns —— 那是所有并发意图共享的字段。这里按【当前 intent】局部

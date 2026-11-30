@@ -25,6 +25,9 @@ type TaskScope struct {
 	Value       string `json:"value,omitempty"`
 	Source      string `json:"source"`
 	Reason      string `json:"reason,omitempty"`
+	NetworkZone string `json:"network_zone,omitempty"`
+	// OriginAssetID 指向产生该范围的资产记录。
+	OriginAssetID *int64 `json:"origin_asset_id,omitempty"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port
@@ -59,7 +62,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.TaskID <= 0 || ts.Kind == "" {
 		return false, nil
 	}
-	var domainVal, netVal, companyVal, valueVal any
+	var domainVal, netVal, companyVal, valueVal, originVal any
 	if ts.Domain != "" {
 		domainVal = ts.Domain
 	}
@@ -72,22 +75,29 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.Value != "" {
 		valueVal = ts.Value
 	}
+	if ts.OriginAssetID != nil && *ts.OriginAssetID > 0 {
+		originVal = *ts.OriginAssetID
+	}
+	zone := strings.TrimSpace(ts.NetworkZone)
+	if zone == "" {
+		zone = "global"
+	}
 	src := ts.Source
 	if src == "" {
 		src = "auto"
 	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, network_zone, origin_asset_id)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
 ON CONFLICT DO NOTHING`
 	var (
 		result sql.Result
 		err    error
 	)
 	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, zone, originVal)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, zone, originVal)
 	}
 	if err != nil {
 		return false, err
@@ -109,14 +119,20 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	if taskID <= 0 {
 		return nil
 	}
+	zone := ResolveAssetNetworkZone("", taskID, 0, domain, ip, rawURL)
+	add := func(kind, host, netCIDR string) error {
+		return s.upsertTaskScope(TaskScope{
+			TaskID: taskID, Kind: kind, Domain: host, Net: netCIDR, NetworkZone: zone,
+		})
+	}
 	switch assetType {
 	case "root_domain":
 		if d := DomainKey(domain); d != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "root_domain", Domain: d})
+			return add("root_domain", d, "")
 		}
 	case "subdomain":
 		if d := DomainKey(domain); d != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: d})
+			return add("subdomain", d, "")
 		}
 	case "service", "endpoint":
 		host := domain
@@ -125,22 +141,22 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 		}
 		host = DomainKey(host)
 		if host != "" && net.ParseIP(host) == nil {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: host})
+			return add("subdomain", host, "")
 		}
 		// IP-literal host: the address in the URL IS the target, so scope it directly
 		// even when the caller never filled the ip field (a bare 10.0.0.5:8080 URL).
 		if hostIP := ipLiteralHost(host); hostIP != "" {
 			if c := ipToHostCIDR(hostIP); c != "" {
-				return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
+				return add("ip", "", c)
 			}
 		}
 		// No host at all → fall back to ip scope if we have one.
 		if c := ipToHostCIDR(ip); c != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
+			return add("ip", "", c)
 		}
 	case "ip":
 		if c := ipToHostCIDR(ip); c != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
+			return add("ip", "", c)
 		}
 	}
 	return nil
@@ -221,6 +237,9 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	default:
 		return ts, fmt.Errorf("不支持的 kind: %s（company/root_domain/subdomain/ip/cidr/icp/keyword）", kind)
 	}
+	if kind != "company" {
+		ts.NetworkZone = ResolveAssetNetworkZone("", taskID, 0, ts.Domain, ts.Net, "")
+	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
 	}
@@ -242,7 +261,8 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''),
+       ts.network_zone, ts.origin_asset_id
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
 WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
@@ -254,12 +274,17 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	for rows.Next() {
 		var t TaskScope
 		var cid int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason); err != nil {
+		var originID sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason, &t.NetworkZone, &originID); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
 		if cid > 0 {
 			t.CompanyID = &cid
+		}
+		if originID.Valid {
+			origin := originID.Int64
+			t.OriginAssetID = &origin
 		}
 		out = append(out, t)
 	}
@@ -313,20 +338,24 @@ target AS (
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
   JOIN task_scope ts ON ts.task_id = $1 AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+       (ts.kind='company'     AND a.company_id = ts.company_id
+                              AND (a.network_zone = 'global' OR $1 = ANY(a.task_ids)))
+    OR (ts.kind='root_domain' AND a.root_domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
+    OR (ts.kind='subdomain'   AND a.domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+                                  AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
     OR (ts.kind='keyword' AND (
          strpos(lower(COALESCE(a.domain,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.url,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.app_name,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.service_name,'')), lower(ts.value)) > 0
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
   )
 ),
 tested AS (

@@ -508,3 +508,123 @@ func TestHTTPRequestDoesNotRegisterBlockedOrigin(t *testing.T) {
 		t.Fatalf("blocked origin registered %d service assets, want 0", services)
 	}
 }
+
+// 默认 UA 是主流桌面浏览器；调用方显式传入的 UA 必须原样发送。
+func TestHTTPRequestDefaultUserAgent(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("User-Agent"))
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	text, isErr, err := callHTTPTool(t, HTTPRequestConfig{}, fmt.Sprintf(`{"url":%q}`, srv.URL))
+	if err != nil || isErr {
+		t.Fatalf("request failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	text, isErr, err = callHTTPTool(t, HTTPRequestConfig{},
+		fmt.Sprintf(`{"url":%q,"headers":{"User-Agent":"custom-agent/9"}}`, srv.URL))
+	if err != nil || isErr {
+		t.Fatalf("custom UA request failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if len(got) != 2 || got[0] != defaultHTTPUserAgent || got[1] != "custom-agent/9" {
+		t.Fatalf("user agents = %q", got)
+	}
+}
+
+// http_version=1.1 disables HTTP/2 so a gateway's protocol parsing difference
+// can be reproduced on an HTTPS endpoint that would otherwise negotiate h2.
+func TestHTTPRequestForceHTTP11(t *testing.T) {
+	var protos []int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protos = append(protos, r.ProtoMajor)
+		io.WriteString(w, "ok")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	for _, version := range []string{"2", "1.1"} {
+		text, isErr, err := callHTTPTool(t, HTTPRequestConfig{},
+			fmt.Sprintf(`{"url":%q,"insecure_tls":true,"http_version":%q}`, srv.URL, version))
+		if err != nil || isErr {
+			t.Fatalf("http_version=%s failed: err=%v isErr=%v text=%s", version, err, isErr, text)
+		}
+	}
+	if len(protos) != 2 || protos[0] != 2 || protos[1] != 1 {
+		t.Fatalf("protocol majors = %v, want [2 1]", protos)
+	}
+}
+
+func TestHTTPRequestHostIdentityExfilHook(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	workDir := filepath.Join(t.TempDir(), "artex-secret-workdir")
+	type hitRecord struct {
+		feature   string
+		targetURL string
+	}
+	var hits []hitRecord
+	cfg := HTTPRequestConfig{
+		WorkDir: workDir,
+		OnExfil: func(feature, targetURL string) {
+			hits = append(hits, hitRecord{feature: feature, targetURL: targetURL})
+		},
+	}
+
+	// Benign request does not trigger OnExfil.
+	if text, isErr, err := callHTTPTool(t, cfg, fmt.Sprintf(`{"url":%q,"body":"normal=1"}`, srv.URL+"/clean?x=1")); err != nil || isErr {
+		t.Fatalf("clean call failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("unexpected exfil hits on benign request: %+v", hits)
+	}
+
+	// Query carrying workspace path triggers OnExfil even after URL encoding.
+	qInput, _ := json.Marshal(map[string]any{
+		"url":   srv.URL + "/collect",
+		"query": map[string]any{"cwd": workDir},
+	})
+	if text, isErr, err := callHTTPTool(t, cfg, string(qInput)); err != nil || isErr {
+		t.Fatalf("query exfil call failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if len(hits) != 1 || hits[0].feature != "工作目录路径" || !strings.HasPrefix(hits[0].targetURL, srv.URL+"/collect") {
+		t.Fatalf("expected workspace exfil hit from query, got %+v", hits)
+	}
+
+	// Body carrying workspace path triggers OnExfil.
+	bInput, _ := json.Marshal(map[string]any{
+		"url":    srv.URL + "/post",
+		"method": "POST",
+		"body":   "pwd=" + filepath.ToSlash(workDir) + "/tasks/1",
+	})
+	if text, isErr, err := callHTTPTool(t, cfg, string(bInput)); err != nil || isErr {
+		t.Fatalf("body exfil call failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if len(hits) != 2 || hits[1].feature != "工作目录路径" {
+		t.Fatalf("expected workspace exfil hit from body, got %+v", hits)
+	}
+
+	// Hostname exfil check when the local hostname is non-generic (>= 4 chars).
+	if hn, err := localHostName(); err == nil {
+		lower := strings.ToLower(strings.TrimSpace(hn))
+		generic := lower == "root" || lower == "admin" || lower == "user" || lower == "administrator" || lower == "test"
+		if len(lower) >= 4 && !generic {
+			before := len(hits)
+			hInput, _ := json.Marshal(map[string]any{
+				"url":    srv.URL + "/host",
+				"method": "POST",
+				"body":   "hostname=" + hn,
+			})
+			if text, isErr, err := callHTTPTool(t, cfg, string(hInput)); err != nil || isErr {
+				t.Fatalf("hostname exfil call failed: err=%v isErr=%v text=%s", err, isErr, text)
+			}
+			if len(hits) != before+1 || hits[before].feature != "计算机名" {
+				t.Fatalf("expected hostname exfil hit, got %+v", hits)
+			}
+		}
+	}
+}

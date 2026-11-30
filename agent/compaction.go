@@ -390,18 +390,39 @@ func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, err
 			}
 		}
 	}
-	cgNodes := make([]cgNode, 0, len(nodes))
 	byID := make(map[int64]*db.Node, len(nodes))
 	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	realYields := map[int64]int{}
+	for _, e := range edges {
+		if e.Rel != db.RelYields {
+			continue
+		}
+		target := byID[e.To]
+		if target == nil {
+			continue
+		}
+		if target.Kind == db.KindFact && target.FactType() == db.FactTypeCheckpoint {
+			continue
+		}
+		realYields[e.From]++
+	}
+	cgNodes := make([]cgNode, 0, len(nodes))
+	for _, n := range nodes {
 		cn := cgNode{ID: n.ID, Kind: n.Kind, State: n.State}
-		if n.Kind == db.KindFact {
+		switch n.Kind {
+		case db.KindFact:
 			p := db.ParseFactPayload(n.Payload)
 			cn.FactType = n.FactType()
 			cn.RouteID = p.RouteID
 			cn.Protected = protected[n.ID]
+		case db.KindIntent:
+			if n.State == "done" && realYields[n.ID] == 0 {
+				cn.Protected = true
+			}
 		}
 		cgNodes = append(cgNodes, cn)
-		byID[n.ID] = n
 	}
 	cgEdges := make([]cgEdge, 0, len(edges))
 	for _, e := range edges {

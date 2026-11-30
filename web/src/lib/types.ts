@@ -3,6 +3,15 @@
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
+export type GoalStatus = "met" | "partial" | "unmet" | "not_applicable";
+export type TaskFinishReason =
+  | ""
+  | "completed"
+  | "timeout"
+  | "budget_exhausted"
+  | "user_stopped"
+  | "manual_finish"
+  | "failed";
 
 export interface Task {
   id: string;
@@ -39,6 +48,10 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  goal_status?: GoalStatus | string;
+  finish_reason?: TaskFinishReason | string;
+  auto_pivot_scope?: boolean;
+  pivot_cloud_metadata?: boolean;
 }
 
 export interface TaskCategory {
@@ -255,6 +268,8 @@ export interface Asset {
   task_source?: string;
   task_source_summary?: string;
   task_source_node_id?: number;
+  network_zone?: string;
+  via_asset_id?: number | null;
 }
 
 export interface IntentAsset {
@@ -473,6 +488,95 @@ export interface EvidenceResponse {
   traffic_enabled: boolean;
 }
 
+// ---- Pivots, Footholds & Task Credentials ----
+export interface InternalNIC {
+  iface: string;
+  cidr: string;
+  ip: string;
+  source: "direct" | "probed" | string;
+}
+
+export interface TaskFoothold {
+  id: number;
+  task_id: number;
+  asset_id: number;
+  kind: "rce_shell" | "webshell" | "ssh" | "ssrf" | "db_exec" | "container" | string;
+  privilege: "user" | "root" | "system" | "container" | "unknown" | string;
+  internal_nics: InternalNIC[];
+  pivot_name: string;
+  state: "active" | "degraded" | "lost" | string;
+  health_note: string;
+  source_fact_id?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TaskPivotDTO {
+  id: number;
+  index: number;
+  name: string;
+  mode: "ssh" | "http_bridge" | "port_forward" | string;
+  via_pivot: string;
+  healthy: boolean;
+  rtt_ms: number;
+  started_at: string;
+  active_connections: number;
+  total_connections: number;
+  bytes_up: number;
+  bytes_down: number;
+  degraded: boolean;
+}
+
+export interface TaskPivotsResponse {
+  pivots: TaskPivotDTO[];
+  footholds: TaskFoothold[];
+}
+
+export type CredentialKind = "password" | "token" | "cookie" | "ssh_key" | "hash";
+export type CredentialHealth = "unknown" | "ok" | "failed" | "locked";
+
+export interface TaskCredential {
+  id: number;
+  task_id: number;
+  role: string;
+  kind: CredentialKind | string;
+  username: string;
+  secret_hint: string;
+  endpoint: string;
+  protocol: string;
+  source_asset_id?: number;
+  source_fact_id?: number;
+  source_activity_id?: number;
+  health: CredentialHealth | string;
+  fail_count: number;
+  cooldown_until?: string;
+  last_verified_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CredentialMatchDTO {
+  credential_id: number;
+  role: string;
+  username: string;
+  fingerprint: string;
+  target_asset_ids: number[];
+}
+
+export interface TaskCredentialsResponse {
+  credentials: TaskCredential[];
+  matches: CredentialMatchDTO[];
+}
+
+export interface TaskCredentialInput {
+  role: string;
+  kind: CredentialKind | string;
+  username: string;
+  secret: string;
+  endpoint: string;
+  protocol: string;
+}
+
 // ---- Workspace file manager (workDir) ----
 export interface WorkspaceEntry {
   name: string;
@@ -590,7 +694,7 @@ export interface ExplorationNodeQuery {
   order?: "asc" | "desc";
 }
 
-// 目标管理卡片用的目标(后端已把 payload 拆成 text/vulnclass)。
+// 目标管理卡片用的目标(后端已把 payload 解析为 text/vulnclass)。
 export interface TaskGoal {
   id: string;
   text: string;
@@ -644,7 +748,9 @@ export interface Finding {
   severity: Severity;
   status: FindingStatus;
   // triage_state 是自动分诊结论(confirmed/verifying/rejected),与人工处置 status 分开。
-  triage_state?: "confirmed" | "verifying" | "rejected";
+  triage_state?: "confirmed" | "verifying" | "rejected" | "stale" | string;
+  triage_refs?: string[];
+  triage_reason?: string;
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
@@ -1196,7 +1302,7 @@ export interface Settings {
   // LLM 轮询(故障转移)。默认关；开启后「未指定模型」的 agent 在当前配置不可用
   // （余额不足/key 失效/限流/服务异常）时自动切到下一个配置。
   llm_pool_enabled?: boolean; // 默认 false
-  // 绑定了指定配置的 agent/任务失败时是否也回落到轮询链。默认 false = 绑定即独占。
+  // 绑定了指定配置的 agent/任务失败时是否也转入轮询链。默认 false = 绑定即独占。
   llm_pool_bind_fallback?: boolean;
   // 操作约束注入范围(默认都开):把任务的 allow/deny 约束拼进对应 agent 的系统提示。
   constraints_inject_planner?: boolean;
@@ -1537,6 +1643,7 @@ export interface InterceptRule {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  tool_scope?: string[];
   created_at: string;
   updated_at: string;
 }

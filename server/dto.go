@@ -61,6 +61,10 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	GoalStatus         string             `json:"goal_status"`      // not_applicable | met | partial | unmet
+	FinishReason       string             `json:"finish_reason"`    // 实际结束原因;空=未结束或历史未知
+	AutoPivotScope     bool               `json:"auto_pivot_scope"`
+	PivotCloudMetadata bool               `json:"pivot_cloud_metadata"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -102,6 +106,43 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
+	total, met := t.goalCounts()
+	return taskDTOWithGoals(t, status, total, met)
+}
+
+// goalCounts reads the task's goal nodes. A missing store has no goals.
+func (t *Task) goalCounts() (total, met int) {
+	if t == nil || t.Store == nil {
+		return 0, 0
+	}
+	goals, err := t.Store.ListByKind(db.KindGoal, 10000)
+	if err != nil {
+		return 0, 0
+	}
+	for _, g := range goals {
+		if g.State == "met" {
+			met++
+		}
+	}
+	return len(goals), met
+}
+
+// goalStatusFromCounts maps goal counts to the API enum. No goal node means the
+// task was driven entirely by direct intents, so progress does not apply.
+func goalStatusFromCounts(total, met int) string {
+	switch {
+	case total == 0:
+		return "not_applicable"
+	case met == total:
+		return "met"
+	case met > 0:
+		return "partial"
+	default:
+		return "unmet"
+	}
+}
+
+func taskDTOWithGoals(t *Task, status string, goalsTotal, goalsMet int) TaskDTO {
 	lifecycle := t.lifecycleSnapshot()
 	llmState := t.llmStateSnapshot()
 	sourceIDs := make([]string, 0, len(lifecycle.SourceTaskIDs))
@@ -134,6 +175,10 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
+		GoalStatus:         goalStatusFromCounts(goalsTotal, goalsMet),
+		FinishReason:       lifecycle.FinishReason,
+		AutoPivotScope:     lifecycle.AutoPivotScope,
+		PivotCloudMetadata: lifecycle.PivotCloudMetadata,
 	}
 }
 
@@ -615,7 +660,7 @@ type LLMProfileDTO struct {
 	Priority    int  `json:"priority"`
 	PoolExclude bool `json:"pool_exclude"`
 	// 收发模式：true=流式(SSE) | false=非流式。没有 omitempty —— false 必须出现在
-	// 响应里，否则前端读不到「非流式」，开关会回落成默认的流式。
+	// 响应里，否则前端读不到「非流式」，开关会退回默认的流式。
 	Streaming bool `json:"streaming"`
 	// 单次回复输出上限(0=不发送，由服务端默认值决定)，以及它用哪个请求字段名
 	// (''=max_tokens | 'max_completion_tokens'，仅 openai 格式有意义)。

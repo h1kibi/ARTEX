@@ -444,7 +444,7 @@ func (s *ExplorationStore) LastToolResultActivity(intentID int64) (*Activity, er
 		COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), metadata, created_at
 FROM activity
 WHERE exploration_id=$1 AND node_id=$2 AND kind='tool_result'
-ORDER BY id DESC LIMIT 1`, s.expID, intentID).Scan(
+ORDER BY (NOT is_error) DESC, id DESC LIMIT 1`, s.expID, intentID).Scan(
 		&a.ID, &worker, &kind, &tool, &toolUseID, &a.IsError, &summary, &metadata, &a.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil

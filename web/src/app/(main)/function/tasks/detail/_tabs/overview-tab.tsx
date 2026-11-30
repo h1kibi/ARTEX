@@ -10,6 +10,7 @@ import {
   ClockIcon,
   CoinsIcon,
   ListChecksIcon,
+  NetworkIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -19,6 +20,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
@@ -144,6 +146,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingConId, setEditingConId] = React.useState<string | null>(null);
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
+  const [pivotPolicyBusy, setPivotPolicyBusy] = React.useState(false);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -310,6 +313,33 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.deleteTaskScope(taskId, row.id);
     } catch {
       await loadScope(); // 删除失败：重新拉取还原
+    }
+  };
+
+  const togglePivotSetting = async (field: "auto_pivot_scope" | "pivot_cloud_metadata", checked: boolean) => {
+    if (!task || pivotPolicyBusy) return;
+    const previous = task[field];
+    setPivotPolicyBusy(true);
+    setTask((prev) => (prev ? { ...prev, [field]: checked } : prev));
+    try {
+      const updated = await api.updateTask(taskId, { [field]: checked });
+      setTask((prev) =>
+        prev
+          ? {
+              ...prev,
+              auto_pivot_scope:
+                updated.auto_pivot_scope ?? (field === "auto_pivot_scope" ? checked : prev.auto_pivot_scope),
+              pivot_cloud_metadata:
+                updated.pivot_cloud_metadata ??
+                (field === "pivot_cloud_metadata" ? checked : prev.pivot_cloud_metadata),
+            }
+          : prev,
+      );
+    } catch (e) {
+      setTask((prev) => (prev ? { ...prev, [field]: previous } : prev));
+      toast.error("更新失败：" + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setPivotPolicyBusy(false);
     }
   };
 
@@ -701,6 +731,31 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskInterceptRulesCard taskId={taskId} />
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <NetworkIcon className="size-4 text-sky-500" /> 跳板范围设置
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-sm">
+            <span className="font-medium">探索立足点可达私网</span>
+            <Switch
+              checked={task?.auto_pivot_scope ?? true}
+              disabled={!task || pivotPolicyBusy}
+              onCheckedChange={(checked) => void togglePivotSetting("auto_pivot_scope", checked)}
+            />
+          </label>
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-sm">
+            <span className="font-medium">允许经跳板访问云元数据</span>
+            <Switch
+              checked={task?.pivot_cloud_metadata ?? false}
+              disabled={!task || pivotPolicyBusy}
+              onCheckedChange={(checked) => void togglePivotSetting("pivot_cloud_metadata", checked)}
+            />
+          </label>
+        </CardContent>
+      </Card>
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -925,6 +980,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </div>
             <Progress value={goalsPct} className="mt-2" />
           </div>
+          {task && (task.goal_status || task.finish_reason || ["done", "failed", "timeout"].includes(task.status)) ? (
+            <div className="col-span-2">
+              <div className="text-xs text-muted-foreground">目标结论 / 结束原因</div>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                {task.goal_status ? <StatusBadge domain="goalStatus" value={task.goal_status} /> : null}
+                {task.finish_reason ? (
+                  <StatusBadge domain="finishReason" value={task.finish_reason} />
+                ) : ["done", "failed", "timeout"].includes(task.status) ? (
+                  <StatusBadge domain="finishReason" value="unknown" />
+                ) : null}
+              </div>
+            </div>
+          ) : null}
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
               <div className="text-xs text-muted-foreground">完成时间</div>

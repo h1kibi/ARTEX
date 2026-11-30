@@ -214,3 +214,50 @@ func TestDigestPayloadPreservesCheckpointRefs(t *testing.T) {
 		t.Fatalf("checkpoint evidence=%#v", refs[0]["evidence_refs"])
 	}
 }
+
+func TestFailedAndProtectedZeroYieldIntentsNeverFold(t *testing.T) {
+	zeroYieldDone := cgNode{ID: 13, Kind: db.KindIntent, State: "done", Protected: true}
+	nodes := []cgNode{
+		intent(1, "done"),
+		fact(2),
+		fact(3),
+		intent(10, "blocked"),
+		intent(11, "exhausted"),
+		intent(12, "stopped"),
+		zeroYieldDone,
+	}
+	edges := []cgEdge{
+		yields(1, 2),
+		yields(1, 3),
+		derived(1, 10),
+		derived(1, 11),
+		derived(1, 12),
+	}
+	g := newColdGraph(nodes, edges)
+	hot := g.hotSet()
+	structCold := g.structuralCold(hot)
+	for _, id := range []int64{10, 11, 12, 13} {
+		if foldableNode(g.nodes[id]) {
+			t.Fatalf("node %d (%s, protected=%v) must not be foldable", id, g.nodes[id].State, g.nodes[id].Protected)
+		}
+		if structCold[id] {
+			t.Fatalf("node %d (%s) must be excluded from structuralCold", id, g.nodes[id].State)
+		}
+	}
+	stamps := map[int64]*int64{
+		1: ptr(1), 2: ptr(1), 3: ptr(1),
+		10: ptr(1), 11: ptr(1), 12: ptr(1), 13: ptr(1),
+	}
+	elig := g.eligibleCold(structCold, stamps, 100, defaultColdParams())
+	blocks := g.group(elig, defaultColdParams())
+	if len(blocks) != 1 {
+		t.Fatalf("expected 1 foldable block for settled chain 1->2,3, got %+v", blocks)
+	}
+	for _, b := range blocks {
+		for _, m := range b.Members {
+			if m == 10 || m == 11 || m == 12 || m == 13 {
+				t.Fatalf("protected/failed intent %d folded into block %+v", m, b)
+			}
+		}
+	}
+}

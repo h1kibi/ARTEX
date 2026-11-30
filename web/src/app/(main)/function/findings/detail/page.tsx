@@ -127,6 +127,11 @@ function FindingDetailInner() {
   }
 
   const title = finding.name || finding.vulnclass || "未分类";
+  const triageRefs = finding.triage_refs?.filter(Boolean) ?? [];
+  const showLegacyMissingRefs =
+    triageRefs.length === 0 &&
+    (finding.triage_state === "confirmed" || (!finding.triage_state && finding.status === "confirmed"));
+  const triageReason = finding.triage_reason?.trim() ?? "";
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
@@ -147,6 +152,7 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          {finding.triage_state ? <StatusBadge domain="triage" value={finding.triage_state} /> : null}
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
           )}
@@ -271,6 +277,34 @@ function FindingDetailInner() {
                     </Select>
                   )}
                 </FieldRow>
+
+                {finding.triage_state ? (
+                  <FieldRow label="自动核验">
+                    <StatusBadge domain="triage" value={finding.triage_state} />
+                  </FieldRow>
+                ) : null}
+
+                {triageRefs.length > 0 || showLegacyMissingRefs ? (
+                  <FieldRow label="核验来源">
+                    {triageRefs.length > 0 ? (
+                      <div className="flex flex-wrap justify-end gap-1">
+                        {triageRefs.map((ref) => (
+                          <Badge key={ref} variant="outline" className="font-mono text-xs font-normal">
+                            {ref}
+                          </Badge>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">来源未留存</span>
+                    )}
+                  </FieldRow>
+                ) : null}
+
+                {triageReason ? (
+                  <FieldRow label="核验说明">
+                    <span className="text-xs leading-relaxed text-muted-foreground">{triageReason}</span>
+                  </FieldRow>
+                ) : null}
 
                 {/* 漏洞类型 */}
                 <FieldRow label="漏洞类型">

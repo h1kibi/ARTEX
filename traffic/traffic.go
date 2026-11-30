@@ -182,6 +182,10 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// pivotResolver maps a tagged pivot index to that pivot's local SOCKS5
+	// listener. Set by the host when a task has pivots; nil means a tagged
+	// pivot request cannot be routed and is refused rather than sent direct.
+	pivotResolver atomic.Pointer[PivotUpstreamResolver]
 	// egressGate, when set, decides whether a request may leave for its target at
 	// all. It is the LAST line of scope enforcement (docs §4.5): a tool hook can be
 	// bypassed by a shell that ignores HTTP_PROXY or by an MCP client with its own
@@ -421,6 +425,21 @@ func OpenWith(dir, addr string, opts Options) (*Traffic, error) {
 			}
 			return nil, fmt.Errorf("egress blocked: %s", reason)
 		}
+		taskID, intentID, pivotIndex := t.TagForRequest(req)
+		if pivotIndex > 0 {
+			resolver := t.pivotResolver.Load()
+			if resolver == nil {
+				return nil, fmt.Errorf("跳板 %d 未配置上游解析器，拒绝直连", pivotIndex)
+			}
+			u, err := (*resolver)(taskID, intentID, pivotIndex)
+			if err != nil {
+				return nil, fmt.Errorf("跳板 %d 不可用: %w", pivotIndex, err)
+			}
+			if u == nil {
+				return nil, fmt.Errorf("跳板 %d 不可用：解析器未返回上游地址，拒绝直连", pivotIndex)
+			}
+			return u, nil
+		}
 		return t.upstream.Load(), nil
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
@@ -591,6 +610,22 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	}
 	t.upstream.Store(u)
 	return nil
+}
+
+// PivotUpstreamResolver resolves the local SOCKS5 listener for a tagged pivot.
+// It must return a non-empty URL for a known, healthy pivot. An error and a nil
+// URL both refuse the request; the caller never falls back to a direct dial,
+// which would expose the host's source address and bypass the pivot's scope.
+type PivotUpstreamResolver func(taskID, intentID int64, pivotIndex int) (*url.URL, error)
+
+// SetPivotResolver installs the pivot upstream resolver. nil removes it, after
+// which a request tagged with a pivot index is refused.
+func (t *Traffic) SetPivotResolver(fn PivotUpstreamResolver) {
+	if fn == nil {
+		t.pivotResolver.Store(nil)
+		return
+	}
+	t.pivotResolver.Store(&fn)
 }
 
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional

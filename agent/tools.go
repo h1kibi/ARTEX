@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/pivot"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -46,6 +48,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64, classi
 			"phase": route.PathPhase, "objective": route.Objective,
 			"success_condition":  route.SuccessCondition,
 			"checkpoint_fact_id": route.CheckpointFactID,
+		}
+		if !n.CreatedAt.IsZero() {
+			m["age_minutes"] = int(time.Since(n.CreatedAt).Minutes())
 		}
 		if route.ExpectedEvidence != nil {
 			m["expected_evidence"] = route.ExpectedEvidence
@@ -144,8 +149,13 @@ type ToolSet struct {
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
 	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	// ManualFinish records that the planner explicitly wrapped the task up through
+	// goal_met. It is a separate signal from per-goal proof: the goals keep the
+	// states their evidence established, and the engine can tell a human-directed
+	// finish apart from "every goal was proven".
+	ManualFinish bool
+	Reason       string
+	writes       WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -207,6 +217,24 @@ type ToolSet struct {
 	// seenHTTPOrigins deduplicates auto-registered http_request origins within one
 	// run, so several paths on the same host:port register the asset only once.
 	seenHTTPOrigins map[string]bool
+
+	// pendingCredentialRefs collects credential ids created by the current
+	// record_fact batch so its result can name them without re-reading activities.
+	pendingCredentialRefs []int64
+
+	// Intranet capabilities. All are optional; every tool that consumes one must
+	// refuse with a tool error when it is nil, because AllDomainTools() is callable
+	// on a task-less tool set.
+	pivots     *pivot.Manager
+	creds      CredentialService
+	footholds  FootholdStore
+	egress     *egress.Guard
+	authLimit  *egress.AuthLimiter
+	rawTraffic RawTrafficRecorder
+	listeners  *ListenerManager
+	// budgetProgress, when wired, reports the task's elapsed and total wall-clock
+	// budget in seconds. nil = budget_stage is omitted from the overview.
+	budgetProgress func(context.Context) (spent, total float64)
 }
 
 // PeerOps is the engine-side registry for worker-to-worker resource requests.
@@ -307,6 +335,37 @@ func (t *ToolSet) SetArtifactRoots(dirs ...string) {
 // by the in-process http_request tool of this run.
 func (t *ToolSet) SetHTTPConfig(cfg HTTPRequestConfig) { t.httpCfg = cfg }
 
+// SetPivotManager wires the task-scoped pivot sessions (pivot_*, net_probe,
+// ssh_exec, db_inspect, tcp_send, web_recon, http_request pivot routing).
+func (t *ToolSet) SetPivotManager(m *pivot.Manager) { t.pivots = m }
+
+// SetCredentialService wires the task-scoped encrypted credential ledger. The
+// agent package only sees this interface, so it never imports server.
+func (t *ToolSet) SetCredentialService(s CredentialService) { t.creds = s }
+
+// SetFootholdStore wires task_footholds persistence for pivot lifecycles and
+// probed private subnets.
+func (t *ToolSet) SetFootholdStore(s FootholdStore) { t.footholds = s }
+
+// SetEgressGuard wires the unified outbound gate used by every built-in socket
+// tool. A nil guard makes those tools refuse instead of dialing unchecked.
+func (t *ToolSet) SetEgressGuard(g *egress.Guard) { t.egress = g }
+
+// SetAuthLimiter wires the shared authentication-storm limiter for raw_path and
+// session_login.
+func (t *ToolSet) SetAuthLimiter(l *egress.AuthLimiter) { t.authLimit = l }
+
+// SetRawTrafficRecorder wires the traffic store used by http_request(raw_path).
+func (t *ToolSet) SetRawTrafficRecorder(r RawTrafficRecorder) { t.rawTraffic = r }
+
+// SetListenerManager wires the task-scoped TCP callback receiver.
+func (t *ToolSet) SetListenerManager(m *ListenerManager) { t.listeners = m }
+
+// SetBudgetProgress wires the task's elapsed/total wall-clock budget (seconds).
+func (t *ToolSet) SetBudgetProgress(fn func(context.Context) (spent, total float64)) {
+	t.budgetProgress = fn
+}
+
 // httpRequest is the in-process HTTP tool. The configuration is resolved per call
 // so a worker's task/intent-tagged proxy and cookie dir apply without rebuilding
 // the tool list.
@@ -329,6 +388,17 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				}
 				t.recordDiscoveredHTTPService(u, status, hdr, body)
 			}
+		}
+		cfg.TaskID = t.taskID
+		cfg.Pivots = t.pivots
+		cfg.Egress = t.guardRef()
+		cfg.AuthLimiter = t.authLimit
+		cfg.RawRecorder = t.rawTraffic
+		if ri := RunInfoFrom(ctx); ri.IntentID > 0 {
+			cfg.IntentID = ri.IntentID
+		}
+		if t.footholds != nil && t.taskID > 0 {
+			cfg.FootholdCIDRs, _ = t.footholds.ListActiveFootholdCIDRs(t.taskID, "")
 		}
 		return cfg
 	})
@@ -443,8 +513,15 @@ func readTool(name, desc string, schema map[string]any, run func(context.Context
 }
 
 func writeTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	return writeToolRaw(name, desc, schema, false, run)
+}
+
+// writeToolRaw builds a write tool that may parse its own arguments. RawInput is
+// set only for tools whose handler answers every malformed shape with a readable
+// tool error instead of letting the harness reject the call before it runs.
+func writeToolRaw(name, desc string, schema map[string]any, rawInput bool, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
 	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
+		Name: name, Description: desc, Schema: schema, RawInput: rawInput,
 		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			return run(ctx, in)
@@ -466,6 +543,11 @@ func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, run func
 
 func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
 	return writeTool(name, desc, schema, t.needExploration(name, run))
+}
+
+// writeExpToolRaw is writeExpTool for a tool that repairs its own arguments.
+func (t *ToolSet) writeExpToolRaw(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	return writeToolRaw(name, desc, schema, true, t.needExploration(name, run))
 }
 
 // needExploration wraps a handler so it only runs with an exploration store.
@@ -1275,7 +1357,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// ProveGoalChecked re-runs the evidence rules inside the write transaction:
 			// the checks above are a separate read, and evidence can be invalidated
 			// (proof traffic removed, a finding demoted) in between.
-			if err := t.ts.ProveGoalCheckedWithInheritance(goal, ev, RevalidateProofEvidenceInTx); err != nil {
+			if err := t.ts.ProveGoalCheckedWithInheritance(goal, ev, func(kind, state string, payload []byte, inherited bool) error {
+				return RevalidateProofEvidenceInTxWithSources(kind, state, payload, inherited, t.ts.ActivitiesByIDs)
+			}); err != nil {
 				return actool.Errorf(fmt.Sprintf("记录目标证明失败：%v", err)), nil
 			}
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
@@ -1299,21 +1383,22 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
-		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
+	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【整体工作已经收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。本工具是人工结束任务的收尾操作：它只记录结束理由，不会把未证明的目标标记为已证明，也不会替任何目标补证据。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是跳过逐个证明、直接从全局收官的手段。",
+		obj(map[string]any{"reason": str("结束任务的理由（说明整体工作为何已收官，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			t.GoalMet = true
+			t.ManualFinish = true
 			t.Reason = a.Reason
-			return actool.Text("acknowledged: goal marked met"), nil
+			return actool.Text("acknowledged: task marked finished"), nil
 		})
 }
 
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeToolRaw("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本（必填：命令输出、日志或可复现步骤；不能只写结论）"),
@@ -1321,7 +1406,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "severity", "summary", "evidence"), true, func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		in = normalizeToolInputArrays(in, "asset_ids", "evidence_refs", "traffic_refs")
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
@@ -1332,7 +1417,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceRefs                                 []string          `json:"evidence_refs"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
-			return actool.Errorf(err.Error()), nil
+			return actool.Errorf(fmt.Sprintf("report_finding 的参数不是合法 JSON：%v。请检查引号与括号是否闭合，字符串里的双引号和换行需要转义；asset_ids/evidence_refs/traffic_refs 用数组，intent_id 用数字或数字字符串。", err)), nil
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
@@ -1503,11 +1588,32 @@ type factItem struct {
 	NeedHuman        bool            `json:"need_human"`
 	NextIntentID     json.RawMessage `json:"next_intent_id"`
 	CheckpointFactID json.RawMessage `json:"checkpoint_fact_id"`
+	// CredentialCandidates carries secrets for one controlled write path only:
+	// record_fact. Each candidate is verified verbatim against its source activity
+	// and encrypted before the node payload is stored; the plaintext is replaced by
+	// credential:<id> in the fact text.
+	CredentialCandidates []credentialCandidate `json:"credential_candidates"`
+}
+
+type credentialCandidate struct {
+	SourceActivityID int64  `json:"source_activity_id"`
+	SourceRef        string `json:"source_ref"`
+	Username         string `json:"username"`
+	Secret           string `json:"secret"`
+	Endpoint         string `json:"endpoint"`
+	Protocol         string `json:"protocol"`
+	Role             string `json:"role"`
+	Kind             string `json:"kind"`
 }
 
 // recordOneFact validates the information type and writes one fact node with its
 // intent→yields edge in the same transaction. defaultIntent is the batch default.
 func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent int64) (int64, error) {
+	credRefs, err := t.captureFactCredentialCandidates(ctx, &it)
+	if err != nil {
+		return 0, err
+	}
+	t.pendingCredentialRefs = append(t.pendingCredentialRefs, credRefs...)
 	payload, intent, err := t.normalizeFactInput(ctx, it, defaultIntent)
 	if err != nil {
 		return 0, err
@@ -1527,12 +1633,79 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	return id, nil
 }
 
+// captureFactCredentialCandidates verifies, encrypts and redacts every structured
+// candidate before the fact is serialized. A candidate whose secret does not
+// appear verbatim in its source activity is rejected as a whole; plaintext never
+// reaches task_credentials, the node payload or the tool result.
+func (t *ToolSet) captureFactCredentialCandidates(ctx context.Context, it *factItem) ([]int64, error) {
+	if len(it.CredentialCandidates) == 0 {
+		return nil, nil
+	}
+	if t.creds == nil || t.taskID <= 0 {
+		return nil, fmt.Errorf("credential_candidates 需要任务凭据服务；当前运行未配置")
+	}
+	var refs []int64
+	for _, c := range it.CredentialCandidates {
+		secret := strings.TrimSpace(c.Secret)
+		if secret == "" {
+			return nil, fmt.Errorf("credential_candidates 的 secret 不能为空")
+		}
+		activityID := c.SourceActivityID
+		if activityID <= 0 && strings.HasPrefix(strings.TrimSpace(c.SourceRef), "activity:") {
+			if n, err := parseRefInt(strings.TrimPrefix(strings.TrimSpace(c.SourceRef), "activity:")); err == nil {
+				activityID = n
+			}
+		}
+		if activityID <= 0 {
+			return nil, fmt.Errorf("credential_candidates 必须带 source_activity_id 或 source_ref=activity:<id>")
+		}
+		activities, err := t.ts.ActivitiesByIDs([]int64{activityID})
+		if err != nil || len(activities) == 0 {
+			return nil, fmt.Errorf("凭据候选来源活动 %d 不可读，已拒绝整条候选", activityID)
+		}
+		verifyValues := []string{secret}
+		if strings.TrimSpace(c.Username) != "" {
+			verifyValues = append([]string{c.Username}, verifyValues...)
+		}
+		if !db.VerifyCredentialInSourceText(activities[0].Detail, verifyValues...) {
+			return nil, fmt.Errorf("凭据候选未在活动 %d 的原文中逐字出现，已拒绝整条候选", activityID)
+		}
+		role := strings.TrimSpace(c.Role)
+		if role == "" {
+			role = "unknown"
+		}
+		kind := strings.TrimSpace(c.Kind)
+		if kind == "" {
+			kind = "password"
+		}
+		sourceActivity := activityID
+		cred, err := t.creds.StoreCandidate(t.taskID, db.TaskCredential{
+			Role: role, Kind: kind, Username: strings.TrimSpace(c.Username),
+			Endpoint: strings.TrimSpace(c.Endpoint), Protocol: strings.TrimSpace(c.Protocol),
+			SourceActivityID: &sourceActivity, Health: "unknown",
+		}, secret)
+		if err != nil {
+			return nil, fmt.Errorf("凭据候选入库失败：%w", err)
+		}
+		ref := "credential:" + itoa64(cred.ID)
+		it.Summary = strings.ReplaceAll(it.Summary, secret, ref)
+		it.Detail = strings.ReplaceAll(it.Detail, secret, ref)
+		it.Evidence = strings.ReplaceAll(it.Evidence, secret, ref)
+		for i := range it.NextActions {
+			it.NextActions[i] = strings.ReplaceAll(it.NextActions[i], secret, ref)
+		}
+		refs = append(refs, cred.ID)
+	}
+	it.CredentialCandidates = nil
+	return refs, nil
+}
+
 // findingLedgerReminder 在 record_fact 已写入漏洞验证进展、但本运行尚未调用
 // report_finding 时追加，避免"验证成果只存在于事实流、正式漏洞台账没有收录"。
 const findingLedgerReminder = "提醒：本次运行记录了漏洞验证进展，尚未调用 report_finding 登记正式漏洞。若已拿到可复现的真实命令输出或流量证据，请立即调用 report_finding 入账，否则正式漏洞台账不会收录该成果。"
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。fact_type 可省略，默认 observation（环境观察）；也可选 claim（带证据的归纳）/ hypothesis（待验证假设）/ finding_candidate（待确认漏洞）。\n"+
+	return t.writeExpToolRaw("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。fact_type 可省略，默认 observation（环境观察）；也可选 claim（带证据的归纳）/ hypothesis（待验证假设）/ finding_candidate（待确认漏洞）。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条；summary=总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条 observation {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。observation/claim/hypothesis 必须带可回查来源：省略 source_activity_ids/evidence_refs 时，系统会自动挂本次意图最近一条 tool_result；要精确引用某一步就传 source_activity_ids（step_id）。evidence_refs 里流量用 traffic:<id>，文件用 artifact:<path>。\n"+
@@ -1571,17 +1744,37 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"checkpoint_fact_id": idp("decision 引用的 checkpoint fact id"),
 			"confidence":         str("observed（输出里直接看到）| inferred（据现象推断）。claim 必填。"),
 			"asset_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"credential_candidates": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"source_activity_id": idp("秘密所在的执行步骤 id"),
+						"source_ref":         str("来源引用，支持 activity:<id>"),
+						"username":           str("登录用户名"),
+						"secret":             str("逐字出现在来源活动中的秘密；入库后明文被替换为 credential:<id>"),
+						"endpoint":           str("登录地址或目标端点"),
+						"protocol":           str("协议：http/ssh/mysql/redis 等"),
+						"role":               str("用途角色"),
+						"kind":               str("类型：password/ssh_key/token/hash/totp/cookie"),
+					},
+					"required": []any{"secret"},
+				},
+				"description": "受控凭据入口：逐字核对来源后加密写入 task_credentials，节点正文与工具返回只保留 credential:<id>",
+			},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			in = normalizeToolInputArrays(in,
 				"facts", "asset_ids", "evidence_refs", "source_activity_ids",
 				"observation_ids", "claim_ids", "hypothesis_ids",
-				"validation_actions", "next_actions")
+				"validation_actions", "next_actions", "credential_candidates")
 			var a struct {
 				Facts    []factItem `json:"facts"`
 				factItem            // 单条模式 + 批量默认 intent_id
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("record_fact 的参数不是合法 JSON：%v。请检查引号与括号是否闭合；facts/asset_ids/evidence_refs/source_activity_ids 等数组字段用数组，不要传字符串化的残缺片段。", err)), nil
+			}
 			if a.Facts != nil && len(a.Facts) == 0 {
 				return actool.Errorf("facts 不能为空"), nil
 			}
@@ -1599,6 +1792,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			}
 
 			ids := make([]int64, len(items))
+			t.pendingCredentialRefs = nil
 			errs := map[string]string{}
 			for i, it := range items {
 				id, err := t.recordOneFact(ctx, it, defaultIntent)
@@ -1608,6 +1802,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				}
 				ids[i] = id
 			}
+			credRefs := t.pendingCredentialRefs
 
 			// 本次成功写入的条目里已有漏洞验证进展，而本运行还没有正式漏洞入账时，
 			// 提醒模型补调 report_finding（已入账的运行不再提醒）。
@@ -1631,12 +1826,19 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				if ledgerReminder {
-					return actool.Text(fmt.Sprintf("fact recorded: %d\n%s", ids[0], findingLedgerReminder)), nil
+				text := fmt.Sprintf("fact recorded: %d", ids[0])
+				if len(credRefs) > 0 {
+					text += "\ncredentials: " + credentialRefList(credRefs)
 				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				if ledgerReminder {
+					text += "\n" + findingLedgerReminder
+				}
+				return actool.Text(text), nil
 			}
 			out := map[string]any{"ids": ids}
+			if len(credRefs) > 0 {
+				out["credentials"] = credentialRefList(credRefs)
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

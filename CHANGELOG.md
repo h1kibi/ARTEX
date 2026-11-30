@@ -6,6 +6,31 @@
 
 #### 新增的功能
 
+- **任务级跳板通道与立足点台账（`internal/pivot`、`task_footholds`）**：新增任务级 `PivotManager`，支持 `ssh` 动态转发（可经
+  `via_pivot` 多级串联）、带随机化请求头或 Cookie HMAC 与到期校验的 `http_bridge`（PHP、JSP、ASPX、Node.js、Python 模板）及
+  `port_forward` 单端口转发，统一暴露本机带随机口令的 `127.0.0.1:0` SOCKS5 入口；`:8788` 录制代理支持 `p<index>` 连接级跳板路由与
+  `TagBridge.SetPivot` 热切换；新增 `pivot_open`、`pivot_list`、`pivot_close`、`pivot_bridge`、`pivot_env` 工具与
+  `/api/tasks/{id}/pivots` 接口，持久化立足点状态与经真实响应验证的可达私网 `internal_nics`。
+- **分层出站门禁与分域资产隔离（`internal/egress`、`network_zone`）**：`EgressGuard` 区分宿主机直连与远端跳板两套保护集，比较前将十进制、
+  八进制、十六进制及 IPv4-mapped IPv6 统一归一化为标准 IPv4；支持任务级 `auto_pivot_scope`（健康立足点可达私网自动探测）与
+  `pivot_cloud_metadata`（远端云元数据受控放行）开关；`assets` 与 `task_scope` 新增 `network_zone` 与 `via_asset_id`，隔离不同任务的私网同址资产。
+- **任务级加密凭据账本与同族目标配对（`internal/vault`、`task_credentials`）**：采用 XChaCha20-Poly1305 加密存储任务凭据，模型上下文、
+  活动记录与 REST 接口仅暴露 `credential_id`、角色、`secret_hint` 与健康状态，支持登录失败计数、冷却期与冻结熔断；新增 `session_login`
+  凭据提交工具、同组件指纹候选资产配对及 `/api/tasks/{id}/credentials` 增删查接口。
+- **内网与协议原生工具集及按意图 BM25 延迟挂载**：新增免 Shell 直接调用解释器的 `python_exec`、本机网卡与路由查询 `net_context`、
+  受驱动并发上限约束的 `net_probe`（含 TLS 证书 SAN 与 HTTP 指纹提取）、纯 Go `ssh_exec`、只读有界 `db_inspect`（MySQL/PostgreSQL/Redis/MSSQL
+  及中文编码修复）、原始字节 `tcp_send`、任务级回连接收 `listener_start`/`listener_sessions`/`listener_stop`、OpenAPI/Actuator/SourceMap
+  探查 `web_recon` 与受控根目录分页读取 `read_output`；`http_request` 新增 `pivot`、`raw_path` 原样路径直写录制与 `http_version` 参数；
+  Worker 基于意图元数据的 BM25 评分仅常驻匹配协议工具并将未命中工具转入按需延迟集合，`ssrf_encode` 默认不绑定任何 Agent。
+- **漏洞核验来源留存、冷图保护、目标达成结论与拦截工具范围**：`findings` 新增 `triage_refs` 与 `triage_reason` 并同步镜像至图谱节点，
+  `agent.ExtractEvidenceAnchors` 支持串内省略号分段顺序核验；`validateProofAnchor` 校验来源活动有效性与归属；冷图压缩保护失败与零产出终态意图不进入折叠块；
+  任务独立记录 `goal_status`（`met`/`partial`/`unmet`/`not_applicable`）与 `finish_reason`（区分正常完成、时限到期、预算耗尽、人工停止、人工收尾与执行故障）；
+  `intercept_rules` 新增 `tool_scope` 适用工具过滤；新增 `redteam-ops`、`ad-attack`、`cloud-container` 三份按需战术技能包，前端任务详情、
+  情报页、资产页、漏洞详情与命令拦截页同步支持上述能力展示与管理。
+- **双端进程护栏、宿主休眠顺延、本机特征审计与工作区边界（`internal/toolguard`、`internal/hostruntime`、`server/workspace.go`）**：
+  `Bash` 与 `python_exec` 共用 Windows Job Object 与 Linux cgroup v2 资源限制及整树回收；跳板连续拨号故障先执行通道 `Healthy` 自检再触发关联意图暂停；
+  运行中任务维持防空闲休眠句柄，检测到墙钟休眠跳变超过 30 秒时记录 `host_suspend` 活动并顺延任务截止时间；任务暂停或终态自动清理 `shared/exec/`
+  临时文件；出站请求携带本机名或工作目录路径时记录安全审计；工作区接口严格限制在 `data/tasks/` 内，拒绝访问 `data/_system/`、`data/traffic/` 与系统密钥。
 - **录制代理明文 HTTP 独立连接池**：`traffic/traffic.go` 在 `sink.Requestheaders` 中对放行的明文 HTTP 请求启用 `UseSeparateClient`，
   由标准连接池按目标主机独立管理上游连接，消除单条客户端代理长连接跨多个内网主机请求时的响应串流。
 - **本机编码与非流量漏洞证据核验增强**：`third_party/norma/tool/task.go` 为 Windows PowerShell 只读命令配置默认 UTF-8 解码，

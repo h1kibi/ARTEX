@@ -1,0 +1,795 @@
+// Package pivot 提供任务级跳板会话、回环 SOCKS5 入口与三种通道驱动。
+package pivot
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egress"
+)
+
+const (
+	ModeSSH         = "ssh"
+	ModeHTTPBridge  = "http_bridge"
+	ModePortForward = "port_forward"
+
+	// DefaultIdleTimeout 控制无连接会话的回收时间。
+	DefaultIdleTimeout = 5 * time.Minute
+	// DegradedFailureThreshold 是通道传输故障的连续次数阈值。
+	DegradedFailureThreshold = 3
+)
+
+// Spec 描述一次跳板会话的建立参数。
+type Spec struct {
+	Name        string
+	Mode        string // ssh | http_bridge | port_forward
+	ViaPivot    string
+	Host        string
+	Port        int
+	User        string
+	Credential  int64
+	LoginURL    string // 预设凭据的目标绑定；空 = 仅允许当前任务已授权的私网与同族资产
+	BridgeURL   string
+	BridgeToken string
+	BridgeLang  string // php | jsp | aspx | node | python
+	TargetHint  string
+}
+
+// Driver 是通道驱动接口。DialContext 的 addr 允许为域名，由跳板远端解析。
+type Driver interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+	Healthy(ctx context.Context) error
+	MaxConcurrency() int
+	Close() error
+}
+
+// Auth 保存 SSH 密码或私钥。
+type Auth struct {
+	Password   string
+	PrivateKey []byte
+}
+
+// TargetStats 记录单个目标的存活连接与字节统计。
+type TargetStats struct {
+	Active      int    `json:"active"`
+	Connections uint64 `json:"connections"`
+	BytesUp     uint64 `json:"bytes_up"`
+	BytesDown   uint64 `json:"bytes_down"`
+}
+
+// Stats 是会话维度的连接统计。
+type Stats struct {
+	Accepted                  uint64                 `json:"accepted"`
+	RejectedAuth              uint64                 `json:"rejected_auth"`
+	Denied                    uint64                 `json:"denied"`
+	Failed                    uint64                 `json:"failed"`
+	ActiveConnections         int                    `json:"active_connections"`
+	TotalConnections          uint64                 `json:"total_connections"`
+	BytesUp                   uint64                 `json:"bytes_up"`
+	BytesDown                 uint64                 `json:"bytes_down"`
+	ConsecutiveTunnelFailures int                    `json:"consecutive_tunnel_failures"`
+	Degraded                  bool                   `json:"degraded"`
+	Targets                   map[string]TargetStats `json:"targets"`
+}
+
+// Session 是已建立的跳板会话快照。
+type Session struct {
+	ID        int64
+	Index     int
+	Name      string
+	Mode      string
+	ViaPivot  string
+	LocalURL  string
+	StartedAt time.Time
+	Healthy   bool
+	RTT       time.Duration
+
+	port  int
+	token string
+	rt    *sessionRuntime
+}
+
+// InternalProxyURL 返回供内部 Go 客户端使用的 socks5 地址。
+func (s *Session) InternalProxyURL() string {
+	if s == nil {
+		return ""
+	}
+	return "socks5://artex:" + s.token + "@127.0.0.1:" + strconv.Itoa(s.port)
+}
+
+// ExternalProxyURL 返回供外部 CLI 使用的 socks5h 地址，域名由跳板远端解析。
+func (s *Session) ExternalProxyURL() string {
+	if s == nil {
+		return ""
+	}
+	return "socks5h://artex:" + s.token + "@127.0.0.1:" + strconv.Itoa(s.port)
+}
+
+// Stats 返回会话当前统计快照。
+func (s *Session) Stats() Stats {
+	if s == nil || s.rt == nil {
+		return Stats{Targets: map[string]TargetStats{}}
+	}
+	return s.rt.snapshot()
+}
+
+// Driver 返回会话底层驱动，用于健康检查或批量探测扩展。
+func (s *Session) Driver() Driver {
+	if s == nil || s.rt == nil {
+		return nil
+	}
+	return s.rt.driver
+}
+
+// Config 保存 Manager 的出站检查规则与凭据来源。
+type Config struct {
+	TaskID             int64
+	Guard              *egress.Guard
+	BlockRules         []db.AssetInterceptRule
+	AllowRules         []db.AssetInterceptRule
+	AutoPivotScope     bool
+	PivotCloudMetadata bool
+	FootholdCIDRs      []*net.IPNet
+	AllowBoundedProbe  bool
+
+	// CredentialLoader 按任务凭据编号解出认证信息。
+	CredentialLoader func(ctx context.Context, id int64) (Auth, error)
+	// HostKeys 保存 (host,port) 到公钥的首次记录。nil 时创建内存存储。
+	HostKeys *HostKeyStore
+	// InsecureHostKeys 显式关闭跳板公钥校验。
+	InsecureHostKeys bool
+	// OnDegraded 在连续传输故障达到阈值时调用一次。
+	OnDegraded func(Session)
+	// IdleTimeout 覆盖默认空闲回收时间。
+	IdleTimeout time.Duration
+	// Now 供测试替换时钟。
+	Now func() time.Time
+}
+
+// Manager 在进程内管理任务的全部跳板会话。
+type Manager struct {
+	cfg Config
+
+	mu       sync.Mutex
+	sessions map[string]*Session
+	order    []*Session
+	nextID   int64
+	nextIdx  int64
+	closed   bool
+
+	factory       func(spec Spec) (Driver, error)
+	customFactory bool
+
+	done     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	now      func() time.Time
+}
+
+// NewManager 创建管理器并启动空闲会话回收协程。
+func NewManager(cfg Config) *Manager {
+	if cfg.Guard == nil {
+		cfg.Guard = egress.NewGuard()
+	}
+	if cfg.HostKeys == nil {
+		cfg.HostKeys = NewHostKeyStore("")
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = DefaultIdleTimeout
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	m := &Manager{
+		cfg:      cfg,
+		sessions: make(map[string]*Session),
+		done:     make(chan struct{}),
+		now:      now,
+	}
+	m.factory = m.defaultFactory
+	m.wg.Add(1)
+	go m.reapLoop()
+	return m
+}
+
+// SetDriverFactory 替换驱动构造逻辑，供集成测试注入本地通道。
+func (m *Manager) SetDriverFactory(fn func(spec Spec) (Driver, error)) {
+	if fn == nil {
+		m.factory = m.defaultFactory
+		m.customFactory = false
+		return
+	}
+	m.factory = fn
+	m.customFactory = true
+}
+
+// Guard 返回出站保护实例。
+func (m *Manager) Guard() *egress.Guard { return m.cfg.Guard }
+
+// Open 按 Spec 与任务凭据建立会话。
+func (m *Manager) Open(ctx context.Context, spec Spec) (*Session, error) {
+	auth := Auth{}
+	if spec.Credential > 0 {
+		if m.cfg.CredentialLoader == nil {
+			return nil, errors.New("未配置任务凭据读取器")
+		}
+		loaded, err := m.cfg.CredentialLoader(ctx, spec.Credential)
+		if err != nil {
+			return nil, fmt.Errorf("读取任务凭据失败：%w", err)
+		}
+		auth = loaded
+	}
+	return m.OpenWithAuth(ctx, spec, auth)
+}
+
+// OpenWithAuth 使用显式认证信息建立会话。
+func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Session, error) {
+	if spec.Name == "" {
+		return nil, errors.New("跳板名称不能为空")
+	}
+	switch spec.Mode {
+	case ModeSSH:
+		if spec.Host == "" || spec.Port <= 0 || spec.User == "" {
+			return nil, errors.New("SSH 跳板必须填写 host、port 与 user")
+		}
+		if auth.Password == "" && len(auth.PrivateKey) == 0 {
+			return nil, errors.New("SSH 跳板缺少密码或私钥")
+		}
+	case ModeHTTPBridge:
+		if spec.BridgeURL == "" {
+			return nil, errors.New("HTTP 桥接必须填写 bridge_url")
+		}
+	case ModePortForward:
+		if spec.Host == "" || spec.Port <= 0 {
+			return nil, errors.New("端口转发必须填写 host 与 port")
+		}
+	default:
+		return nil, fmt.Errorf("不支持的跳板模式：%s", spec.Mode)
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("跳板管理器已关闭")
+	}
+	if _, exists := m.sessions[spec.Name]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("跳板名称已存在：%s", spec.Name)
+	}
+	m.mu.Unlock()
+
+	var parent *Session
+	if spec.ViaPivot != "" {
+		var ok bool
+		parent, ok = m.Get(spec.ViaPivot)
+		if !ok {
+			return nil, fmt.Errorf("上级跳板不存在：%s", spec.ViaPivot)
+		}
+	}
+
+	driver, err := m.buildDriver(ctx, spec, auth, parent)
+	if err != nil {
+		return nil, err
+	}
+
+	healthCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	start := m.now()
+	healthErr := driver.Healthy(healthCtx)
+	rtt := m.now().Sub(start)
+	cancel()
+	if healthErr != nil {
+		_ = driver.Close()
+		return nil, fmt.Errorf("跳板健康检查失败：%w", healthErr)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = driver.Close()
+		return nil, fmt.Errorf("创建回环监听失败：%w", err)
+	}
+	token, err := randomToken(24)
+	if err != nil {
+		_ = listener.Close()
+		_ = driver.Close()
+		return nil, err
+	}
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = listener.Close()
+		_ = driver.Close()
+		return nil, errors.New("回环监听地址类型异常")
+	}
+
+	rt := newSessionRuntime(driver, token, m.cfg.OnDegraded)
+	sess := &Session{
+		ID:        atomic.AddInt64(&m.nextID, 1),
+		Index:     int(atomic.AddInt64(&m.nextIdx, 1)),
+		Name:      spec.Name,
+		Mode:      spec.Mode,
+		ViaPivot:  spec.ViaPivot,
+		LocalURL:  "socks5://" + addr.String(),
+		StartedAt: m.now(),
+		Healthy:   true,
+		RTT:       rtt,
+		port:      addr.Port,
+		token:     token,
+		rt:        rt,
+	}
+	rt.session = sess
+	rt.manager = m
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = listener.Close()
+		_ = driver.Close()
+		return nil, errors.New("跳板管理器已关闭")
+	}
+	if _, exists := m.sessions[spec.Name]; exists {
+		m.mu.Unlock()
+		_ = listener.Close()
+		_ = driver.Close()
+		return nil, fmt.Errorf("跳板名称已存在：%s", spec.Name)
+	}
+	m.sessions[spec.Name] = sess
+	m.order = append(m.order, sess)
+	m.mu.Unlock()
+
+	rt.listener = listener
+	go rt.serve()
+
+	return sess, nil
+}
+
+func (m *Manager) buildDriver(ctx context.Context, spec Spec, auth Auth, parent *Session) (Driver, error) {
+	if m.customFactory {
+		return m.factory(spec)
+	}
+	switch spec.Mode {
+	case ModeSSH:
+		return newSSHDriver(ctx, spec, auth, parent, m.cfg)
+	case ModeHTTPBridge:
+		return newHTTPBridgeDriver(ctx, spec, parent)
+	case ModePortForward:
+		return newPortForwardDriver(spec, parent)
+	default:
+		return nil, fmt.Errorf("不支持的跳板模式：%s", spec.Mode)
+	}
+}
+
+func (m *Manager) defaultFactory(spec Spec) (Driver, error) {
+	return nil, errors.New("缺少认证信息，无法构造驱动")
+}
+
+// Get 按名称返回会话。
+func (m *Manager) Get(name string) (*Session, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[name]
+	return s, ok
+}
+
+// List 返回当前全部会话快照。
+func (m *Manager) List() []Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Session, 0, len(m.order))
+	for _, s := range m.order {
+		snapshot := *s
+		snapshot.Healthy = s.rt.healthyState()
+		snapshot.RTT = s.rt.currentRTT()
+		out = append(out, snapshot)
+	}
+	return out
+}
+
+// Close 关闭指定会话并返回其统计。
+func (m *Manager) Close(name string) (Stats, error) {
+	m.mu.Lock()
+	s, ok := m.sessions[name]
+	if !ok {
+		m.mu.Unlock()
+		return Stats{}, fmt.Errorf("跳板不存在：%s", name)
+	}
+	delete(m.sessions, name)
+	for i, item := range m.order {
+		if item == s {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			break
+		}
+	}
+	m.mu.Unlock()
+	stats := s.rt.close()
+	return stats, nil
+}
+
+// UpdatePolicy refreshes task scope rules and foothold subnets for active sessions.
+func (m *Manager) UpdatePolicy(blockRules, allowRules []db.AssetInterceptRule, autoPivotScope, pivotCloudMetadata bool, footholdCIDRs []*net.IPNet) {
+	m.mu.Lock()
+	m.cfg.BlockRules = append([]db.AssetInterceptRule(nil), blockRules...)
+	m.cfg.AllowRules = append([]db.AssetInterceptRule(nil), allowRules...)
+	m.cfg.AutoPivotScope = autoPivotScope
+	m.cfg.PivotCloudMetadata = pivotCloudMetadata
+	m.cfg.FootholdCIDRs = append([]*net.IPNet(nil), footholdCIDRs...)
+	m.mu.Unlock()
+}
+
+// CloseAll 关闭全部会话。
+func (m *Manager) CloseAll() {
+	m.mu.Lock()
+	items := append([]*Session(nil), m.order...)
+	m.order = nil
+	m.sessions = make(map[string]*Session)
+	m.mu.Unlock()
+	for _, s := range items {
+		s.rt.close()
+	}
+}
+
+// Shutdown 停止回收协程并关闭全部会话。
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	m.mu.Unlock()
+	m.stopOnce.Do(func() { close(m.done) })
+	m.CloseAll()
+	m.wg.Wait()
+}
+
+func (m *Manager) reapLoop() {
+	defer m.wg.Done()
+	interval := m.cfg.IdleTimeout / 4
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-ticker.C:
+			m.reapIdle()
+		}
+	}
+}
+
+func (m *Manager) reapIdle() {
+	cutoff := m.now().Add(-m.cfg.IdleTimeout).UnixNano()
+	m.mu.Lock()
+	var idle []string
+	for name, s := range m.sessions {
+		if s.rt.activeCount() == 0 && s.rt.lastUsed() < cutoff {
+			idle = append(idle, name)
+		}
+	}
+	m.mu.Unlock()
+	for _, name := range idle {
+		_, _ = m.Close(name)
+	}
+}
+
+func (m *Manager) checkTarget(host string, port int) egress.Decision {
+	m.mu.Lock()
+	cfg := m.cfg
+	blockRules := append([]db.AssetInterceptRule(nil), cfg.BlockRules...)
+	allowRules := append([]db.AssetInterceptRule(nil), cfg.AllowRules...)
+	footholds := append([]*net.IPNet(nil), cfg.FootholdCIDRs...)
+	m.mu.Unlock()
+	return cfg.Guard.Check(egress.CheckRequest{
+		Mode:               egress.ModePivot,
+		TaskID:             cfg.TaskID,
+		Host:               host,
+		Port:               port,
+		BlockRules:         blockRules,
+		AllowRules:         allowRules,
+		AutoPivotScope:     cfg.AutoPivotScope,
+		PivotCloudMetadata: cfg.PivotCloudMetadata,
+		FootholdCIDRs:      footholds,
+		AllowBoundedProbe:  cfg.AllowBoundedProbe,
+	})
+}
+
+func randomToken(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("生成跳板口令失败：%w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// sessionRuntime 保存单个会话的监听、信号量与统计。
+type sessionRuntime struct {
+	session  *Session
+	driver   Driver
+	manager  *Manager
+	listener net.Listener
+	token    string
+	sem      chan struct{}
+	done     chan struct{}
+	once     sync.Once
+
+	mu            sync.Mutex
+	accepted      uint64
+	rejectedAuth  uint64
+	denied        uint64
+	failed        uint64
+	totalConns    uint64
+	bytesUp       uint64
+	bytesDown     uint64
+	active        int
+	targets       map[string]TargetStats
+	tunnelFails   int
+	degraded      bool
+	probing       bool
+	rtt           time.Duration
+	healthy       bool
+	onDegraded    func(Session)
+	lastUsedNanos atomic.Int64
+}
+
+func newSessionRuntime(driver Driver, token string, onDegraded func(Session)) *sessionRuntime {
+	max := driver.MaxConcurrency()
+	if max <= 0 {
+		max = 1
+	}
+	rt := &sessionRuntime{
+		driver:     driver,
+		token:      token,
+		sem:        make(chan struct{}, max),
+		done:       make(chan struct{}),
+		targets:    make(map[string]TargetStats),
+		onDegraded: onDegraded,
+		healthy:    true,
+	}
+	rt.touch()
+	return rt
+}
+
+func (rt *sessionRuntime) serve() {
+	for {
+		conn, err := rt.listener.Accept()
+		if err != nil {
+			return
+		}
+		go rt.handleConn(conn)
+	}
+}
+
+func (rt *sessionRuntime) handleConn(conn net.Conn) {
+	defer conn.Close()
+	rt.touch()
+	if !rt.authenticate(conn) {
+		return
+	}
+	host, port, ok := rt.readConnectRequest(conn)
+	if !ok {
+		return
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	if decision := rt.ownerDecision(host, port); !decision.Allowed {
+		rt.bumpDenied(decision.Reason)
+		_ = writeSocksReply(conn, socksReplyNotAllowed)
+		return
+	}
+	if !rt.acquire() {
+		_ = writeSocksReply(conn, socksReplyGeneralFailure)
+		return
+	}
+	defer rt.release(target)
+	rt.countTarget(target)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-rt.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	upstream, err := rt.driver.DialContext(ctx, "tcp", target)
+	if err != nil {
+		rt.recordDialFailure(err)
+		_ = writeSocksReply(conn, socksReplyForError(err))
+		return
+	}
+	defer upstream.Close()
+	if err := writeSocksReply(conn, socksReplySuccess); err != nil {
+		return
+	}
+	rt.markDialSuccess()
+	rt.touch()
+	up, down := relay(conn, upstream)
+	rt.addBytes(target, up, down)
+	rt.touch()
+}
+
+func (rt *sessionRuntime) ownerDecision(host string, port int) egress.Decision {
+	m := rt.manager
+	if m == nil {
+		return egress.Decision{Allowed: true}
+	}
+	return m.checkTarget(host, port)
+}
+
+func (rt *sessionRuntime) acquire() bool {
+	select {
+	case rt.sem <- struct{}{}:
+		return true
+	case <-rt.done:
+		return false
+	}
+}
+
+func (rt *sessionRuntime) release(target string) {
+	<-rt.sem
+	rt.mu.Lock()
+	stats := rt.targets[target]
+	if stats.Active > 0 {
+		stats.Active--
+	}
+	rt.targets[target] = stats
+	if rt.active > 0 {
+		rt.active--
+	}
+	rt.mu.Unlock()
+	rt.touch()
+}
+
+func (rt *sessionRuntime) close() Stats {
+	rt.once.Do(func() {
+		close(rt.done)
+		if rt.listener != nil {
+			_ = rt.listener.Close()
+		}
+		_ = rt.driver.Close()
+	})
+	return rt.snapshot()
+}
+
+func (rt *sessionRuntime) snapshot() Stats {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := Stats{
+		Accepted:                  rt.accepted,
+		RejectedAuth:              rt.rejectedAuth,
+		Denied:                    rt.denied,
+		Failed:                    rt.failed,
+		ActiveConnections:         rt.active,
+		TotalConnections:          rt.totalConns,
+		BytesUp:                   rt.bytesUp,
+		BytesDown:                 rt.bytesDown,
+		ConsecutiveTunnelFailures: rt.tunnelFails,
+		Degraded:                  rt.degraded,
+		Targets:                   make(map[string]TargetStats, len(rt.targets)),
+	}
+	for k, v := range rt.targets {
+		out.Targets[k] = v
+	}
+	return out
+}
+
+func (rt *sessionRuntime) bumpDenied(reason string) {
+	_ = reason
+	rt.mu.Lock()
+	rt.denied++
+	rt.mu.Unlock()
+}
+
+func (rt *sessionRuntime) recordDialFailure(err error) {
+	tunnel := isTunnelFailure(err)
+	rt.mu.Lock()
+	rt.failed++
+	if !tunnel {
+		rt.mu.Unlock()
+		return
+	}
+	rt.tunnelFails++
+	if rt.tunnelFails < DegradedFailureThreshold || rt.degraded || rt.probing {
+		rt.mu.Unlock()
+		return
+	}
+	rt.probing = true
+	rt.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	healthErr := rt.driver.Healthy(probeCtx)
+	cancel()
+
+	rt.mu.Lock()
+	rt.probing = false
+	if healthErr == nil {
+		rt.tunnelFails = 0
+		rt.healthy = true
+		rt.degraded = false
+		rt.mu.Unlock()
+		return
+	}
+	var (
+		sess    Session
+		hasSess bool
+		cb      func(Session)
+	)
+	if !rt.degraded {
+		rt.degraded = true
+		rt.healthy = false
+		if rt.session != nil {
+			sess = *rt.session
+			hasSess = true
+		}
+		cb = rt.onDegraded
+	}
+	rt.mu.Unlock()
+	if cb != nil && hasSess {
+		cb(sess)
+	}
+}
+
+func (rt *sessionRuntime) markDialSuccess() {
+	rt.mu.Lock()
+	rt.tunnelFails = 0
+	rt.degraded = false
+	rt.healthy = true
+	rt.mu.Unlock()
+}
+
+func (rt *sessionRuntime) addBytes(target string, up, down uint64) {
+	rt.mu.Lock()
+	stats := rt.targets[target]
+	stats.BytesUp += up
+	stats.BytesDown += down
+	rt.targets[target] = stats
+	rt.bytesUp += up
+	rt.bytesDown += down
+	rt.mu.Unlock()
+}
+
+func (rt *sessionRuntime) countTarget(target string) {
+	rt.mu.Lock()
+	stats := rt.targets[target]
+	stats.Active++
+	stats.Connections++
+	rt.active++
+	rt.totalConns++
+	rt.accepted++
+	rt.targets[target] = stats
+	rt.mu.Unlock()
+}
+
+func (rt *sessionRuntime) touch()          { rt.lastUsedNanos.Store(time.Now().UnixNano()) }
+func (rt *sessionRuntime) lastUsed() int64 { return rt.lastUsedNanos.Load() }
+func (rt *sessionRuntime) activeCount() int {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.active
+}
+
+func (rt *sessionRuntime) healthyState() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.healthy
+}
+
+func (rt *sessionRuntime) currentRTT() time.Duration {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.rtt
+}

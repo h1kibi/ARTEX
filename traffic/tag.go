@@ -30,11 +30,12 @@ const tagUser = "artex"
 // exchangeTag is the run identity stamped onto recorded exchanges. Zero values
 // mean "unknown" and are stored as 0.
 type exchangeTag struct {
-	TaskID   int64
-	IntentID int64
+	TaskID     int64
+	IntentID   int64
+	PivotIndex int
 }
 
-func (t exchangeTag) zero() bool { return t.TaskID == 0 && t.IntentID == 0 }
+func (t exchangeTag) zero() bool { return t.TaskID == 0 && t.IntentID == 0 && t.PivotIndex == 0 }
 
 // tagFromProxyAuth parses `Proxy-Authorization: Basic base64(artex:t<int>_i<int>)`.
 // Anything else (Basic with another username, Bearer tokens, junk) is not a tag
@@ -85,6 +86,12 @@ func parseTagCredential(pass string) (exchangeTag, bool) {
 			tag.TaskID, seen = n, true
 		case 'i', 'I':
 			tag.IntentID, seen = n, true
+		case 'p', 'P':
+			pivot, err := strconv.Atoi(part[1:])
+			if err != nil {
+				return exchangeTag{}, false
+			}
+			tag.PivotIndex, seen = pivot, true
 		default:
 			return exchangeTag{}, false
 		}
@@ -99,7 +106,12 @@ func parseTagCredential(pass string) (exchangeTag, bool) {
 // taskID/intentID of 0 leave the corresponding component out; both 0 returns the
 // plain proxy URL unchanged (no credential, no attribution).
 func ProxyURLWithTag(proxyURL string, taskID, intentID int64) string {
-	if proxyURL == "" || (taskID == 0 && intentID == 0) {
+	return ProxyURLWithPivot(proxyURL, taskID, intentID, 0)
+}
+
+// ProxyURLWithPivot renders the proxy URL with a pivot component.
+func ProxyURLWithPivot(proxyURL string, taskID, intentID int64, pivotIndex int) string {
+	if proxyURL == "" || (taskID == 0 && intentID == 0 && pivotIndex <= 0) {
 		return proxyURL
 	}
 	scheme, rest, ok := strings.Cut(proxyURL, "://")
@@ -111,7 +123,7 @@ func ProxyURLWithTag(proxyURL string, taskID, intentID int64) string {
 	if at := strings.LastIndex(rest, "@"); at >= 0 {
 		rest = rest[at+1:]
 	}
-	cred := tagUser + ":" + TagCredential(taskID, intentID)
+	cred := tagUser + ":" + TagCredentialWithPivot(taskID, intentID, pivotIndex)
 	return scheme + "://" + cred + "@" + rest
 }
 
@@ -120,6 +132,16 @@ func ProxyURLWithTag(proxyURL string, taskID, intentID int64) string {
 // impossible to confuse with a user's own credentials.
 func TagCredential(taskID, intentID int64) string {
 	return "t" + strconv.FormatInt(taskID, 10) + "_i" + strconv.FormatInt(intentID, 10)
+}
+
+// TagCredentialWithPivot appends the pivot index when one is selected:
+// t<task>_i<intent>_p<index>.
+func TagCredentialWithPivot(taskID, intentID int64, pivotIndex int) string {
+	cred := TagCredential(taskID, intentID)
+	if pivotIndex <= 0 {
+		return cred
+	}
+	return cred + "_p" + strconv.Itoa(pivotIndex)
 }
 
 // --- per-connection tag storage ---
@@ -243,6 +265,14 @@ func (t *Traffic) tagForRequest(req *http.Request) exchangeTag {
 		return tag
 	}
 	return t.addrTag(req.RemoteAddr)
+}
+
+// TagForRequest exposes the resolved run identity of an inbound request. The
+// credential it carries wins; otherwise the tag remembered for its client
+// connection (a CONNECT tunnel sends the credential once) is used.
+func (t *Traffic) TagForRequest(req *http.Request) (taskID, intentID int64, pivotIndex int) {
+	tag := t.tagForRequest(req)
+	return tag.TaskID, tag.IntentID, tag.PivotIndex
 }
 
 // ClientDisconnected releases the tags a closed connection may still hold.

@@ -21,6 +21,10 @@ type Asset struct {
 	Type       string  `json:"type"`
 	CompanyID  *int64  `json:"company_id,omitempty"`
 	TaskIDs    []int64 `json:"task_ids"`
+	// NetworkZone 隔离私网记录：global 共享，task:<id>:* 只属于该任务。
+	NetworkZone string `json:"network_zone,omitempty"`
+	// ViaAssetID 记录该资产经哪个立足点资产发现。
+	ViaAssetID *int64 `json:"via_asset_id,omitempty"`
 	Domain     string  `json:"domain,omitempty"`
 	RootDomain string  `json:"root_domain,omitempty"`
 	IP         string  `json:"ip,omitempty"`
@@ -132,6 +136,15 @@ func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int6
 		return resolveCompanyWithICP(s.tx, rootDomain, ipStr, icp)
 	}
 	return s.company.ResolveCompanyWithICP(rootDomain, ipStr, icp)
+}
+
+// resolveAssetCompany 只在 global 域做企业自动归属。私网任务域里两个企业可能
+// 声明相同 10.x/172.x 网段，裸 CIDR 归属会把任务私有资产串到别的企业。
+func (s *AssetStore) resolveAssetCompany(zone, rootDomain, ipStr, icp string) (*int64, error) {
+	if zone != "global" {
+		return nil, nil
+	}
+	return s.resolveCompanyWithICP(rootDomain, ipStr, icp)
 }
 
 // =====================================================================
@@ -263,9 +276,11 @@ func nullableInt(v int) interface{} {
 
 // UpsertRootDomainReq is the input for UpsertRootDomain.
 type UpsertRootDomainReq struct {
-	Domain string
-	ICP    string
-	TaskID int64
+	Domain      string
+	ICP         string
+	TaskID      int64
+	NetworkZone string
+	ViaAssetID  int64
 }
 
 // UpsertRootDomain idempotently inserts or merges a root domain asset.
@@ -279,7 +294,8 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 			return scoped.UpsertRootDomain(req)
 		})
 	}
-	companyID, err := s.resolveCompanyWithICP(domain, "", req.ICP)
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, domain, "", "")
+	companyID, err := s.resolveAssetCompany(zone, domain, "", req.ICP)
 	if err != nil {
 		return 0, err
 	}
@@ -291,16 +307,19 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 		taskIDs = "{}"
 	}
 
-	var icpVal any
+	var icpVal, viaVal any
 	if req.ICP != "" {
 		icpVal = req.ICP
+	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
 	}
 
 	var id int64
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, task_ids)
-VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
-ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
+INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, task_ids, network_zone, via_asset_id)
+VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[], $5, $6)
+ON CONFLICT (domain, network_zone) WHERE type = 'root_domain' DO UPDATE SET
     icp        = COALESCE(EXCLUDED.icp, assets.icp),
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
@@ -314,7 +333,7 @@ ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
-RETURNING id`, domain, icpVal, companyID, taskIDs).Scan(&id)
+RETURNING id`, domain, icpVal, companyID, taskIDs, zone, viaVal).Scan(&id)
 	return id, err
 }
 
@@ -349,6 +368,8 @@ type UpsertIPReq struct {
 	BoundDomains []string
 	OpenPorts    []PortService
 	TaskID       int64
+	NetworkZone  string
+	ViaAssetID   int64
 }
 
 // UpsertIP idempotently inserts or merges an IP asset.
@@ -365,7 +386,8 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 		})
 	}
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP("", req.IP, "")
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, "", req.IP, "")
+	companyID, err := s.resolveAssetCompany(zone, "", req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -383,16 +405,19 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 		return 0, err
 	}
 
-	var csegVal any
+	var csegVal, viaVal any
 	if cseg != "" {
 		csegVal = cseg
+	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
 	}
 
 	var id int64
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids)
-VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[])
-ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
+INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids, network_zone, via_asset_id)
+VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[], $7, $8)
+ON CONFLICT (ip, network_zone) WHERE type = 'ip' DO UPDATE SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(assets.bound_domains || EXCLUDED.bound_domains))),
     open_ports    = (
         SELECT ARRAY(
@@ -414,7 +439,7 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
     END,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
-RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
+RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs, zone, viaVal).Scan(&id)
 	return id, err
 }
 
@@ -463,6 +488,8 @@ type UpsertSubdomainReq struct {
 	RecordValue []string
 	ICP         string
 	TaskID      int64
+	NetworkZone string
+	ViaAssetID  int64
 }
 
 // UpsertSubdomain idempotently inserts or merges a subdomain asset and triggers
@@ -483,18 +510,6 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		rootDomain = domain
 	}
 
-	// Resolve by root domain first, then the asset's exact normalized ICP.
-	companyID, err := s.resolveCompanyWithICP(rootDomain, "", req.ICP)
-	if err != nil {
-		return 0, err
-	}
-
-	// side effect 1: ensure root domain exists
-	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
-		Domain: rootDomain,
-		TaskID: req.TaskID,
-	})
-
 	// side effect 2: if A/AAAA record, upsert each IP + bind domain.
 	// RecordValue is []string; each element may itself be comma-separated (legacy).
 	var ipStr string // first valid IP, used for the subdomain row itself
@@ -512,14 +527,30 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 					IP:           candidate,
 					BoundDomains: []string{domain},
 					TaskID:       req.TaskID,
+					NetworkZone:  req.NetworkZone,
+					ViaAssetID:   req.ViaAssetID,
 				})
 			}
 		}
 	}
 
+	// side effect 1: ensure root domain exists in the same network zone
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, domain, ipStr, "")
+	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+		Domain:      rootDomain,
+		TaskID:      req.TaskID,
+		NetworkZone: zone,
+		ViaAssetID:  req.ViaAssetID,
+	})
+
+	// Resolve by root domain first, then the asset's exact normalized ICP.
+	companyID, err := s.resolveAssetCompany(zone, rootDomain, "", req.ICP)
+	if err != nil {
+		return 0, err
+	}
 	cseg := calcCSegment(ipStr)
 	if companyID == nil && ipStr != "" {
-		companyID, _ = s.resolveCompanyWithICP("", ipStr, "")
+		companyID, _ = s.resolveAssetCompany(zone, "", ipStr, "")
 	}
 
 	var taskIDs string
@@ -529,7 +560,7 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		taskIDs = "{}"
 	}
 
-	var icpVal, csegVal, ipVal any
+	var icpVal, csegVal, ipVal, viaVal any
 	if req.ICP != "" {
 		icpVal = req.ICP
 	}
@@ -539,13 +570,16 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	if ipStr != "" {
 		ipVal = ipStr
 	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
+	}
 	recordType := req.RecordType
 	recordValueArr := marshalStringArray(req.RecordValue)
 
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids)
-VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
-ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
+INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids, network_zone, via_asset_id)
+VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[], $10, $11)
+ON CONFLICT (domain, COALESCE(record_type,''), network_zone) WHERE type = 'subdomain' DO UPDATE SET
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp          = COALESCE(EXCLUDED.icp, assets.icp),
@@ -562,7 +596,7 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
     last_seen    = now()
-RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, taskIDs).Scan(&id)
+RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, taskIDs, zone, viaVal).Scan(&id)
 	return id, err
 }
 
@@ -693,6 +727,8 @@ type UpsertHTTPServiceReq struct {
 	Auth          []map[string]any
 	IP            string // optional, from async DNS
 	TaskID        int64
+	NetworkZone   string
+	ViaAssetID    int64
 }
 
 // UpsertHTTPService inserts or merges an HTTP service asset. Domain, port,
@@ -729,7 +765,8 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, domain, req.IP, normURL)
+	companyID, err := s.resolveAssetCompany(zone, rootDomain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -747,7 +784,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 		return 0, err
 	}
 
-	var domainVal, ipVal, csegVal, titleVal, faviconVal any
+	var domainVal, ipVal, csegVal, titleVal, faviconVal, viaVal any
 	if domain != "" {
 		domainVal = domain
 	}
@@ -763,20 +800,23 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if req.FaviconMMH3 != "" {
 		faviconVal = req.FaviconMMH3
 	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
+	}
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
     c_segment, favicon_mmh3, technologies, status_code, content_length, page_title,
-    auth, company_id, company_source, task_ids
+    auth, company_id, company_source, task_ids, network_zone, via_asset_id
 )
 VALUES (
     'service', $1, 'http', $2, $3, $4, $5, $6,
     $7::cidr, $8, $9::text[], $10, $11, $12,
-    $13::jsonb[], $14, 'scope', $15::bigint[]
+    $13::jsonb[], $14, 'scope', $15::bigint[], $16, $17
 )
-ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
+ON CONFLICT (url, network_zone) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     status_code    = COALESCE(EXCLUDED.status_code,    assets.status_code),
     content_length = COALESCE(EXCLUDED.content_length, assets.content_length),
     page_title     = COALESCE(EXCLUDED.page_title,     assets.page_title),
@@ -804,14 +844,14 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
 		csegVal, faviconVal, techsArr, req.StatusCode, req.ContentLength, titleVal,
-		authJSON, companyID, taskIDs,
+		authJSON, companyID, taskIDs, zone, viaVal,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
 
 	// side effects: register root_domain + subdomain as their own assets too
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	s.linkHostAssets(domain, rootDomain, req.TaskID, zone, req.ViaAssetID)
 	if req.IP != "" {
 		var boundDomains []string
 		if domain != "" {
@@ -826,6 +866,8 @@ RETURNING id`,
 			BoundDomains: boundDomains,
 			OpenPorts:    openPorts,
 			TaskID:       req.TaskID,
+			NetworkZone:  zone,
+			ViaAssetID:   req.ViaAssetID,
 		})
 	}
 	return id, nil
@@ -843,6 +885,8 @@ type UpsertOtherServiceReq struct {
 	ServiceName string
 	Auth        []map[string]any
 	TaskID      int64
+	NetworkZone string
+	ViaAssetID  int64
 }
 
 // UpsertOtherService inserts or merges a non-HTTP service asset.
@@ -884,7 +928,8 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, domain, req.IP, "")
+	companyID, err := s.resolveAssetCompany(zone, rootDomain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -901,7 +946,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 		return 0, err
 	}
 
-	var domainVal, rootDomainVal, ipVal, csegVal any
+	var domainVal, rootDomainVal, ipVal, csegVal, viaVal any
 	if domain != "" {
 		domainVal = domain
 	}
@@ -914,15 +959,18 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	if cseg != "" {
 		csegVal = cseg
 	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
+	}
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
-    c_segment, auth, company_id, company_source, task_ids
+    c_segment, auth, company_id, company_source, task_ids, network_zone, via_asset_id
 )
-VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9::bigint[])
-ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
+VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9::bigint[], $10, $11)
+ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name, network_zone) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
@@ -945,7 +993,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
-		csegVal, authJSON, companyID, taskIDs,
+		csegVal, authJSON, companyID, taskIDs, zone, viaVal,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -962,24 +1010,30 @@ RETURNING id`,
 			BoundDomains: boundDomains,
 			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
 			TaskID:       req.TaskID,
+			NetworkZone:  zone,
+			ViaAssetID:   req.ViaAssetID,
 		})
 	}
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	s.linkHostAssets(domain, rootDomain, req.TaskID, zone, req.ViaAssetID)
 	return id, nil
 }
 
 // linkHostAssets ensures a service/endpoint's host is also registered as its own
 // root_domain and (when it's a real subdomain, not the apex or an IP) subdomain
 // asset — so those asset types stay populated and can anchor task scope. Best-effort.
-func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
+func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64, networkZone string, viaAssetID int64) {
 	// An IP literal is not a domain: RootDomain() returns it unchanged as its own
 	// "root", so a naive call here created a bogus type='root_domain' row per
 	// internal IP (the dirty-asset complaint in docs §4.5). IPs belong in assets.ip.
 	if rootDomain != "" && net.ParseIP(DomainKey(rootDomain)) == nil {
-		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
+		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+			Domain: rootDomain, TaskID: taskID, NetworkZone: networkZone, ViaAssetID: viaAssetID,
+		})
 	}
 	if domain != "" && domain != rootDomain && net.ParseIP(DomainKey(domain)) == nil {
-		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{
+			Domain: domain, TaskID: taskID, NetworkZone: networkZone, ViaAssetID: viaAssetID,
+		})
 	}
 }
 
@@ -1000,11 +1054,13 @@ func ipLiteralHost(host string) string {
 
 // UpsertEndpointReq is the input for UpsertEndpoint.
 type UpsertEndpointReq struct {
-	URL    string
-	Method string
-	Params []map[string]any
-	IP     string // optional
-	TaskID int64
+	URL         string
+	Method      string
+	Params      []map[string]any
+	IP          string // optional
+	TaskID      int64
+	NetworkZone string
+	ViaAssetID  int64
 }
 
 // UpsertEndpoint inserts or merges an endpoint asset. Domain, port, root_domain
@@ -1042,7 +1098,8 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	zone := ResolveAssetNetworkZone(req.NetworkZone, req.TaskID, req.ViaAssetID, domain, req.IP, normURL)
+	companyID, err := s.resolveAssetCompany(zone, rootDomain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -1059,7 +1116,7 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 		return 0, err
 	}
 
-	var domainVal, rootDomainVal, ipVal, csegVal any
+	var domainVal, rootDomainVal, ipVal, csegVal, viaVal any
 	if domain != "" {
 		domainVal = domain
 	}
@@ -1072,15 +1129,18 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if cseg != "" {
 		csegVal = cseg
 	}
+	if req.ViaAssetID > 0 {
+		viaVal = req.ViaAssetID
+	}
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
-    params, company_id, company_source, task_ids, c_segment
+    params, company_id, company_source, task_ids, c_segment, network_zone, via_asset_id
 )
-VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr)
-ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
+VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr, $11, $12)
+ON CONFLICT (url, method, network_zone) WHERE type = 'endpoint' DO UPDATE SET
     params     = (
         SELECT ARRAY(
             SELECT DISTINCT ON ((elem->>'location'), (elem->>'name')) elem
@@ -1103,16 +1163,18 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
-		paramsJSON, companyID, taskIDs, csegVal,
+		paramsJSON, companyID, taskIDs, csegVal, zone, viaVal,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
 	// side effects: endpoint previously registered none — register its host as
 	// root_domain + subdomain(+IP) so those asset types get populated too.
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	s.linkHostAssets(domain, rootDomain, req.TaskID, zone, req.ViaAssetID)
 	if req.IP != "" {
-		_, _ = s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID})
+		_, _ = s.UpsertIP(UpsertIPReq{
+			IP: req.IP, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: req.ViaAssetID,
+		})
 	}
 	return id, nil
 }
@@ -1131,6 +1193,7 @@ func (s *AssetStore) QueryByType(typ string, limit, offset int) ([]*Asset, error
 	}
 	rows, err := s.db.Query(`
 SELECT id, type, company_id, array_to_json(task_ids)::text,
+       COALESCE(network_zone,'global'), via_asset_id,
        COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
        COALESCE(c_segment::text,''), port,
        COALESCE(icp,''), array_to_json(bound_domains)::text, array_to_json(open_ports)::text, COALESCE(record_type,''),
@@ -1162,6 +1225,7 @@ func (s *AssetStore) CountByType(typ string) (int, error) {
 // limit <= 0 means no limit.
 func (s *AssetStore) QueryByCompany(companyID int64, typ string, limit, offset int) ([]*Asset, error) {
 	q := `SELECT id, type, company_id, array_to_json(task_ids)::text,
+       COALESCE(network_zone,'global'), via_asset_id,
        COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
        COALESCE(c_segment::text,''), port,
        COALESCE(icp,''), array_to_json(bound_domains)::text, array_to_json(open_ports)::text, COALESCE(record_type,''),
@@ -1214,6 +1278,7 @@ func pageClause(args *[]any, limit, offset int) string {
 // QueryByTask returns assets rows that have a given task_id in task_ids.
 func (s *AssetStore) QueryByTask(taskID int64, typ string, limit, offset int) ([]*Asset, error) {
 	q := `SELECT id, type, company_id, array_to_json(task_ids)::text,
+       COALESCE(network_zone,'global'), via_asset_id,
        COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
        COALESCE(c_segment::text,''), port,
        COALESCE(icp,''), array_to_json(bound_domains)::text, array_to_json(open_ports)::text, COALESCE(record_type,''),
@@ -1412,6 +1477,7 @@ FROM assets a JOIN other_assets o ON o.id=a.id`, taskID, explorationID)
 }
 
 const assetSelectCols = `SELECT id, type, company_id, array_to_json(task_ids)::text,
+       COALESCE(network_zone,'global'), via_asset_id,
        COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
        COALESCE(c_segment::text,''), port,
        COALESCE(icp,''), array_to_json(bound_domains)::text, array_to_json(open_ports)::text, COALESCE(record_type,''),
@@ -1533,9 +1599,10 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 		var taskIDsRaw, boundDomainsRaw, openPortsRaw, recordValueRaw, techsRaw, authRaw, paramsRaw, extraRaw []byte
 		var port, statusCode sql.NullInt64
 		var contentLength sql.NullInt64
-		var companyID sql.NullInt64
+		var companyID, viaAssetID sql.NullInt64
 		if err := rows.Scan(
 			&a.ID, &a.Type, &companyID, &taskIDsRaw,
+			&a.NetworkZone, &viaAssetID,
 			&a.Domain, &a.RootDomain, &a.IP, &a.CSegment, &port,
 			&a.ICP, &boundDomainsRaw, &openPortsRaw, &a.RecordType,
 			&recordValueRaw, &a.BundleID, &a.AppName,
@@ -1550,6 +1617,10 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 		if companyID.Valid {
 			cid := companyID.Int64
 			a.CompanyID = &cid
+		}
+		if viaAssetID.Valid {
+			via := viaAssetID.Int64
+			a.ViaAssetID = &via
 		}
 		if port.Valid {
 			p := int(port.Int64)

@@ -134,23 +134,38 @@ function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
 function SourceCell({ asset }: { asset: Asset }) {
   const source = firstText([asset.task_source], "legacy");
   const summary = firstText([asset.task_source_summary], "由历史任务资产关联迁移，暂无更详细来源说明");
+  const privateZone = asset.network_zone && asset.network_zone !== "global" ? asset.network_zone : "";
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Badge variant="outline" className="max-w-28 shrink-0 font-normal">
-          <span className="truncate">{taskAssetSourceLabel(source)}</span>
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Badge variant="outline" className="max-w-28 shrink-0 font-normal">
+            <span className="truncate">{taskAssetSourceLabel(source)}</span>
+          </Badge>
+        </TooltipTrigger>
+        <TooltipContent side="left" align="start" className="max-w-sm">
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="font-medium">{taskAssetSourceLabel(source)}</span>
+            <span className="[overflow-wrap:anywhere]">{summary}</span>
+            {privateZone ? <span className="font-mono opacity-80">网络域 {privateZone}</span> : null}
+            {asset.via_asset_id ? <span className="font-mono opacity-80">入口资产 #{asset.via_asset_id}</span> : null}
+            {asset.task_source_node_id ? (
+              <span className="font-mono opacity-80">来源节点 #{asset.task_source_node_id}</span>
+            ) : null}
+          </div>
+        </TooltipContent>
+      </Tooltip>
+      {privateZone ? (
+        <Badge
+          variant="outline"
+          className="border-violet-500/25 bg-violet-500/15 font-mono text-[11px] font-normal text-violet-600 dark:text-violet-400"
+          title={asset.via_asset_id ? `网络域 ${privateZone} · 入口资产 #${asset.via_asset_id}` : `网络域 ${privateZone}`}
+        >
+          <NetworkIcon className="size-3" />
+          {privateZone}
         </Badge>
-      </TooltipTrigger>
-      <TooltipContent side="left" align="start" className="max-w-sm">
-        <div className="flex min-w-0 flex-col gap-1">
-          <span className="font-medium">{taskAssetSourceLabel(source)}</span>
-          <span className="[overflow-wrap:anywhere]">{summary}</span>
-          {asset.task_source_node_id ? (
-            <span className="font-mono opacity-80">来源节点 #{asset.task_source_node_id}</span>
-          ) : null}
-        </div>
-      </TooltipContent>
-    </Tooltip>
+      ) : null}
+    </div>
   );
 }
 

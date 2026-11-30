@@ -380,12 +380,69 @@ func (t *ToolSet) validateProofAnchor(n *db.Node) error {
 	if db.IsFactExpired(db.ParseFactPayload(n.Payload), time.Now()) {
 		return fmt.Errorf("节点 #%d 已超过 valid_until 有效期，不能作为已确认证据", n.ID)
 	}
+	// A claim whose only provenance is tool activities must rest on a step that
+	// actually succeeded. Without this check a timed-out probe, a platform block or
+	// an evaluator teardown could be cited as proof of a positive result.
+	if ft := n.FactType(); ft == db.FactTypeObservation || ft == db.FactTypeClaim || ft == db.FactTypeLegacyUnknown {
+		p := db.ParseFactPayload(n.Payload)
+		if len(p.EvidenceRefs) == 0 && len(p.SourceActivityIDs) > 0 {
+			if err := t.validateProofSourceActivities(p.SourceActivityIDs); err != nil {
+				return fmt.Errorf("节点 #%d %w", n.ID, err)
+			}
+		}
+	}
 	if n.Inherited {
 		if ok, why := db.CanInheritFact(n, time.Now()); !ok {
 			return fmt.Errorf("节点 #%d 来自关联任务，但受继承策略限制（%s），不能作为已确认证据", n.ID, why)
 		}
 	}
 	return nil
+}
+
+// validateProofSourceActivities checks that at least one cited activity is a
+// genuine successful step. A missing row, a tool error, a connection timeout, a
+// platform-control block or an evaluator teardown cannot carry a positive goal
+// conclusion by itself.
+func (t *ToolSet) validateProofSourceActivities(ids []int64) error {
+	if t.ts == nil {
+		return fmt.Errorf("缺少探索图存储，无法核查来源活动")
+	}
+	acts, err := t.ts.ActivitiesByIDs(ids)
+	if err != nil {
+		return fmt.Errorf("核查来源活动失败：%w", err)
+	}
+	valid := 0
+	for _, a := range acts {
+		if activitySupportsProof(a) {
+			valid++
+		}
+	}
+	if valid > 0 {
+		return nil
+	}
+	if len(acts) == 0 {
+		return fmt.Errorf("来源活动 %v 均不属于本任务或其直接来源任务，不能作为已确认证据", ids)
+	}
+	return fmt.Errorf("来源活动均为错误、连接超时、平台管控拦截或评测环境结束，不能作为正面结论的已确认证据")
+}
+
+// activitySupportsProof rejects a step whose own record says it did not produce
+// a usable result. Text markers are matched only as whole phrases to avoid
+// rejecting legitimate output that merely mentions the same words.
+func activitySupportsProof(a db.Activity) bool {
+	if a.IsError {
+		return false
+	}
+	text := a.Summary + "\n" + a.Detail
+	lowered := strings.ToLower(text)
+	if strings.Contains(lowered, "context deadline exceeded") ||
+		strings.Contains(text, "【ARTEX 平台管控") {
+		return false
+	}
+	if strings.Contains(lowered, "already finished") && strings.Contains(lowered, "invalid_state") {
+		return false
+	}
+	return true
 }
 
 // FindingTriageState reads a finding node's Auto-Triager state. Missing/empty =
@@ -805,14 +862,40 @@ func RevalidateProofEvidence(kind, state string, payload []byte) error {
 // node is identified by id alone, so the policy (sensitivity, validity, fact type)
 // must be re-applied there instead of trusting the earlier read.
 func RevalidateProofEvidenceInTx(kind, state string, payload []byte, inherited bool) error {
+	return RevalidateProofEvidenceInTxWithSources(kind, state, payload, inherited, nil)
+}
+
+// RevalidateProofEvidenceInTxWithSources is RevalidateProofEvidenceInTx plus the
+// source-activity check for a fact whose only provenance is tool steps. The
+// lookup is passed in because the transaction callback has no store of its own.
+func RevalidateProofEvidenceInTxWithSources(kind, state string, payload []byte, inherited bool, lookup func([]int64) ([]db.Activity, error)) error {
 	if err := RevalidateProofEvidence(kind, state, payload); err != nil {
 		return err
 	}
-	if !inherited || kind != db.KindFact {
+	if inherited && kind == db.KindFact {
+		if ok, why := db.CanInheritFact(&db.Node{Kind: kind, State: state, Payload: payload}, time.Now()); !ok {
+			return fmt.Errorf("来源任务的证据受继承策略限制（%s），不能作为已确认证据", why)
+		}
+	}
+	if kind != db.KindFact || lookup == nil || state == db.StateOrigin {
 		return nil
 	}
-	if ok, why := db.CanInheritFact(&db.Node{Kind: kind, State: state, Payload: payload}, time.Now()); !ok {
-		return fmt.Errorf("来源任务的证据受继承策略限制（%s），不能作为已确认证据", why)
+	p := db.ParseFactPayload(payload)
+	if len(p.EvidenceRefs) > 0 || len(p.SourceActivityIDs) == 0 {
+		return nil
+	}
+	acts, err := lookup(p.SourceActivityIDs)
+	if err != nil {
+		return fmt.Errorf("核查来源活动失败：%w", err)
+	}
+	valid := 0
+	for _, a := range acts {
+		if activitySupportsProof(a) {
+			valid++
+		}
+	}
+	if valid == 0 {
+		return fmt.Errorf("来源活动均为错误、连接超时、平台管控拦截、评测环境结束或不存在，不能作为正面结论的已确认证据")
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -24,6 +25,10 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/hostruntime"
+	"github.com/Autumn-27/artex/internal/pivot"
+	"github.com/Autumn-27/artex/internal/vault"
 	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
@@ -64,6 +69,9 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	FinishReason         string                 `json:"finish_reason"`          // 任务实际结束原因;空=未结束或历史未知
+	AutoPivotScope       bool                   `json:"auto_pivot_scope"`
+	PivotCloudMetadata   bool                   `json:"pivot_cloud_metadata"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -77,6 +85,13 @@ type Task struct {
 	// lifecycleMu or steerMu, because task cleanup runs outside those locks.
 	bgMu    sync.Mutex      `json:"-"`
 	bgTasks *actool.Manager `json:"-"`
+	pivotMu     sync.Mutex           `json:"-"`
+	pivots      *pivot.Manager       `json:"-"`
+	pivotCfgFn  func() pivot.Config  `json:"-"`
+	wakeMu      sync.Mutex           `json:"-"`
+	wakeRelease func()               `json:"-"`
+	bridgeMu    sync.Mutex           `json:"-"`
+	tagBridges  []*traffic.TagBridge `json:"-"`
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -98,12 +113,15 @@ type taskLifecycleState struct {
 	QueuedAt      int64
 	QueueMode     string
 	CompletedAt   int64
+	FinishReason  string
 	FirstRunAt    int64
 	DeadlineAt    int64
 	SourceTaskIDs []int64
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	AutoPivotScope     bool
+	PivotCloudMetadata bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -125,12 +143,15 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		QueuedAt:      t.QueuedAt,
 		QueueMode:     t.QueueMode,
 		CompletedAt:   t.CompletedAt,
+		FinishReason:  t.FinishReason,
 		FirstRunAt:    t.FirstRunAt,
 		DeadlineAt:    t.DeadlineAt,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+		AutoPivotScope:     t.AutoPivotScope,
+		PivotCloudMetadata: t.PivotCloudMetadata,
 	}
 }
 
@@ -181,6 +202,185 @@ func (t *Task) CleanupTaskManager() {
 	}
 }
 
+// PivotManager returns the task-scoped pivot manager, creating it on first use.
+func (t *Task) PivotManager() *pivot.Manager {
+	if t == nil {
+		return nil
+	}
+	t.pivotMu.Lock()
+	defer t.pivotMu.Unlock()
+	if t.pivots == nil {
+		var cfg pivot.Config
+		if t.pivotCfgFn != nil {
+			cfg = t.pivotCfgFn()
+		} else {
+			taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+			cfg = pivot.Config{TaskID: taskID, AutoPivotScope: true}
+		}
+		t.pivots = pivot.NewManager(cfg)
+	}
+	return t.pivots
+}
+
+// PeekPivotManager returns the task's pivot manager when one has already been
+// initialized, avoiding background reaper allocation on read-only queries.
+func (t *Task) PeekPivotManager() *pivot.Manager {
+	if t == nil {
+		return nil
+	}
+	t.pivotMu.Lock()
+	defer t.pivotMu.Unlock()
+	return t.pivots
+}
+
+// CloseTaskPivots closes every active pivot listener for this task while
+// keeping the manager instance reusable after a resume.
+func (t *Task) CloseTaskPivots() {
+	if t == nil {
+		return
+	}
+	pm := t.PeekPivotManager()
+	if pm != nil {
+		pm.CloseAll()
+	}
+	t.SetTagBridgePivot(0)
+}
+
+// ShutdownPivots permanently stops the task's pivot manager and closes all
+// associated proxy bridges.
+func (t *Task) ShutdownPivots() {
+	if t == nil {
+		return
+	}
+	t.pivotMu.Lock()
+	pm := t.pivots
+	t.pivots = nil
+	t.pivotMu.Unlock()
+	if pm != nil {
+		pm.Shutdown()
+	}
+	t.closeTagBridges()
+}
+
+// AcquireWakeLock acquires a single idempotent host wake-lock for this task.
+func (t *Task) AcquireWakeLock() {
+	if t == nil || strings.TrimSpace(t.ID) == "" {
+		return
+	}
+	t.wakeMu.Lock()
+	if t.wakeRelease == nil {
+		t.wakeRelease = hostruntime.AcquireWakeLock(t.ID)
+	}
+	t.wakeMu.Unlock()
+}
+
+// ReleaseWakeLock releases the task's host wake-lock if held.
+func (t *Task) ReleaseWakeLock() {
+	if t == nil {
+		return
+	}
+	t.wakeMu.Lock()
+	rel := t.wakeRelease
+	t.wakeRelease = nil
+	t.wakeMu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+// SuspendRuntime reclaims live pivots, callback listeners, wake-locks, and
+// background processes when a task pauses or reaches a terminal state.
+func (t *Task) SuspendRuntime(listeners *agent.ListenerManager) {
+	if t == nil {
+		return
+	}
+	t.CloseTaskPivots()
+	if listeners != nil {
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 {
+			listeners.CloseTask(taskID)
+		}
+	}
+	t.ReleaseWakeLock()
+	t.CleanupTaskManager()
+	t.cleanupSharedExec()
+}
+
+// ShutdownRuntime permanently tears down all task-owned runtime resources on
+// task deletion, archival, or server shutdown.
+func (t *Task) ShutdownRuntime(listeners *agent.ListenerManager) {
+	if t == nil {
+		return
+	}
+	t.ShutdownPivots()
+	if listeners != nil {
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 {
+			listeners.CloseTask(taskID)
+		}
+	}
+	t.ReleaseWakeLock()
+	t.CleanupTaskManager()
+	t.cleanupSharedExec()
+
+}
+
+func (t *Task) cleanupSharedExec() {
+	if t == nil || strings.TrimSpace(t.dataDir) == "" || strings.TrimSpace(t.ID) == "" {
+		return
+	}
+	agent.CleanupSharedExecDir(filepath.Join(t.dataDir, "tasks", t.ID))
+}
+
+func (t *Task) registerTagBridge(b *traffic.TagBridge) {
+	if t == nil || b == nil {
+		return
+	}
+	t.bridgeMu.Lock()
+	t.tagBridges = append(t.tagBridges, b)
+	t.bridgeMu.Unlock()
+}
+
+func (t *Task) unregisterTagBridge(b *traffic.TagBridge) {
+	if t == nil || b == nil {
+		return
+	}
+	t.bridgeMu.Lock()
+	kept := t.tagBridges[:0]
+	for _, item := range t.tagBridges {
+		if item != b {
+			kept = append(kept, item)
+		}
+	}
+	t.tagBridges = kept
+	t.bridgeMu.Unlock()
+}
+
+// SetTagBridgePivot updates the active pivot index across all live TagBridges
+// owned by this task without restarting connected clients.
+func (t *Task) SetTagBridgePivot(index int) {
+	if t == nil {
+		return
+	}
+	t.bridgeMu.Lock()
+	bridges := append([]*traffic.TagBridge(nil), t.tagBridges...)
+	t.bridgeMu.Unlock()
+	for _, b := range bridges {
+		b.SetPivot(index)
+	}
+}
+
+func (t *Task) closeTagBridges() {
+	if t == nil {
+		return
+	}
+	t.bridgeMu.Lock()
+	bridges := t.tagBridges
+	t.tagBridges = nil
+	t.bridgeMu.Unlock()
+	for _, b := range bridges {
+		_ = b.Close()
+	}
+}
+
 func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	if t == nil || update == nil {
 		return
@@ -196,12 +396,15 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode
 	t.CompletedAt = state.CompletedAt
+	t.FinishReason = state.FinishReason
 	t.FirstRunAt = state.FirstRunAt
 	t.DeadlineAt = state.DeadlineAt
 	t.SourceTaskIDs = append(t.SourceTaskIDs[:0], state.SourceTaskIDs...)
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.AutoPivotScope = state.AutoPivotScope
+	t.PivotCloudMetadata = state.PivotCloudMetadata
 	t.lifecycleMu.Unlock()
 }
 
@@ -312,6 +515,18 @@ type Manager struct {
 	// oast is the built-in out-of-band callback listener (nil = disabled). Its two
 	// agent tools are host tools, so every agent that is bound to them sees them.
 	oast *oast.Server
+	vault           *vault.Vault
+	egressGuard     *egress.Guard
+	authLimiter     *egress.AuthLimiter
+	listeners       *agent.ListenerManager
+	pivotHostKeys   *pivot.HostKeyStore
+	degradedMu      sync.RWMutex
+	onPivotDegraded func(taskID int64, sess pivot.Session)
+	closed          atomic.Bool
+
+	secretMu      sync.RWMutex
+	knownSecrets  map[int64]map[int64]string
+	secretsLoaded map[int64]bool
 }
 
 // Settings keys the UI toggles at runtime.
@@ -332,7 +547,7 @@ const (
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
 	// 不可用(余额不足/key 失效/限流/服务异常)时自动切到下一个配置。
 	// settingLLMPoolBindFallback 仅在轮询开启时有意义:默认关闭,即 agent/任务显式
-	// 绑定了某个配置就只用它、失败即失败;开启后绑定的配置失败也会回落到轮询链。
+	// 绑定了某个配置就只用它、失败即失败;开启后绑定的配置失败也会退回轮询链。
 	settingLLMPoolOn           = "llm_pool_enabled"
 	settingLLMPoolBindFallback = "llm_pool_bind_fallback"
 	// 任务并发上限:开关 + 上限数。默认关闭;开启后默认上限 5(见 defaultConcurrencyLimit)。
@@ -448,7 +663,28 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureOASTTable(); err != nil {
 		log.Printf("[oast] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	v, err := vault.Open(dir)
+	if err != nil {
+		_ = pg.Close()
+		return nil, fmt.Errorf("open vault: %w", err)
+	}
+	pgPort := parsePGPort(dsn)
+	proxyPort := parseListenPort(proxyAddr)
+	m := &Manager{
+		dir:           dir,
+		pg:            pg,
+		assets:        pg.Assets(),
+		tasks:         map[string]*Task{},
+		interceptor:   intercept.New(pg),
+		vault:         v,
+		egressGuard:   egress.NewGuard(8787, 8788, pgPort, proxyPort),
+		authLimiter:   egress.NewAuthLimiter(60*time.Second, 40),
+		listeners:     agent.NewListenerManager(),
+		pivotHostKeys: pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
+		knownSecrets:  make(map[int64]map[int64]string),
+		secretsLoaded: make(map[int64]bool),
+	}
+	intercept.RegisterSecretRedactor(m.redactKnownSecrets)
 	if proxyAddr != "" {
 		// TLS policy is a config-file decision (see config.Traffic): the proxy is the
 		// one enforcement point for every request now, so whether it verifies target
@@ -483,6 +719,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			tr.SetEgressGate(func(taskID int64, host string, req *http.Request) (bool, string) {
 				return m.checkEgressAllowed(taskID, host, req)
 			})
+			tr.SetPivotResolver(m.resolvePivotUpstream)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -492,7 +729,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 	}
 	// 内置 OAST 带外回调服务(docs §4.3 WP6)。监听失败不阻塞启动:agent 侧拿到
-	// 的是"服务未启用"的明确报错，而不是一个永远不会回连的 URL。
+	// 的是"服务未启用"的明确报错，不会给出一个永远不会回连的 URL。
 	if oa := config.OASTConfig(); oa.Enabled {
 		// Ids are 62-bit random values (see oast.nextID): no shared sequence, clock or
 		// database read is involved, so a restart, a failed persist or a second
@@ -501,8 +738,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			Addr: oa.Addr, PublicURL: oa.PublicURL, DNSAddr: oa.DNSAddr,
 			InteractshURL: oa.InteractshURL, InteractshToken: oa.InteractshToken,
 		})
-		// 回调同时落库：内存环形缓冲只保证本次进程内可回查，进程重启后
-		// checkpoint / finding 里的 oast:<id> 会失去依据。落库失败不影响回连本身。
+		// 回调同时写入数据库：内存环形缓冲只保证本次进程内可回查，进程重启后
+		// checkpoint / finding 里的 oast:<id> 会失去依据。写入失败不影响回连本身。
 		osrv.SetPersist(func(ev oast.Interaction) error {
 			err := pg.InsertOASTInteraction(pgdb.OASTInteraction{
 				ID: ev.ID, Token: ev.Token, TaskID: ev.TaskID, IntentID: ev.IntentID,
@@ -846,7 +1083,29 @@ func (m *Manager) bridgeOwnProxy(ctx context.Context, raw string) (string, io.Cl
 	if bridge == nil {
 		return raw, nil, false, nil
 	}
-	return bridge.ProxyURL(), bridge, true, nil
+	task, _ := m.Task(strconv.FormatInt(ri.TaskID, 10))
+	if task != nil {
+		if idx := m.activePivotIndexForIntent(task, ri.IntentID); idx > 0 {
+			bridge.SetPivot(idx)
+		}
+		task.registerTagBridge(bridge)
+	}
+	return bridge.ProxyURL(), &trackedTagBridge{task: task, bridge: bridge}, true, nil
+}
+
+type trackedTagBridge struct {
+	task   *Task
+	bridge *traffic.TagBridge
+}
+
+func (b *trackedTagBridge) Close() error {
+	if b.task != nil {
+		b.task.unregisterTagBridge(b.bridge)
+	}
+	if b.bridge != nil {
+		return b.bridge.Close()
+	}
+	return nil
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
@@ -953,10 +1212,8 @@ func encodeJSON(v any) json.RawMessage {
 func (m *Manager) HostTools() []actool.CoreTool {
 	var tools []actool.CoreTool
 	if m.traffic != nil && m.TrafficEnabled() {
-		tools = append(tools, m.traffic.Tools()...)
+		tools = append(tools, wrapHostTrafficTools(m.traffic, m.traffic.Tools())...)
 	}
-	// OAST 工具不受流量捕获开关影响(带外回调与 MITM 录制无关)。token 绑定当前 run
-	// 的 (task, intent)，由 RunInfo 从 ctx 读——工具装配闭包拿不到运行身份。
 	if m.oast != nil {
 		tools = append(tools, m.oast.Tools(func(ctx context.Context) (int64, int64) {
 			ri := agent.RunInfoFrom(ctx)
@@ -973,6 +1230,16 @@ func (m *Manager) OAST() *oast.Server { return m.oast }
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
+func (m *Manager) Vault() *vault.Vault               { return m.vault }
+func (m *Manager) EgressGuard() *egress.Guard        { return m.egressGuard }
+func (m *Manager) AuthLimiter() *egress.AuthLimiter  { return m.authLimiter }
+func (m *Manager) Listeners() *agent.ListenerManager { return m.listeners }
+
+func (m *Manager) SetPivotDegradedHandler(fn func(taskID int64, sess pivot.Session)) {
+	m.degradedMu.Lock()
+	m.onPivotDegraded = fn
+	m.degradedMu.Unlock()
+}
 
 // ProxyAddr returns the egress proxy address agents route target traffic through.
 //
@@ -1044,11 +1311,8 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
-	// Pooled MCP clients (browsers, npx trees) are process-scoped, not task-scoped,
-	// so shutdown is the one place that must reap all of them.
+	m.closed.Store(true)
 	mcpPoolInstance().CloseAll()
-	// Collect the live tasks under m.mu, then kill their task-scoped background
-	// processes outside the lock: Cleanup waits for process teardown.
 	m.mu.Lock()
 	tasks := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
@@ -1056,8 +1320,9 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Unlock()
 	for _, t := range tasks {
-		t.CleanupTaskManager()
+		t.ShutdownRuntime(m.listeners)
 	}
+	hostruntime.ReleaseAllWakeLocks()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1122,40 +1387,125 @@ func (m *Manager) wireTaskAssetRules(t *Task) {
 //     allowed and the inner request is filtered by its full URL — which is exactly
 //     what CONNECT is for.
 func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Request) (bool, string) {
-	if m.assets == nil || strings.TrimSpace(host) == "" {
+	if strings.TrimSpace(host) == "" {
 		return true, ""
 	}
-	block, allow, err := m.taskAssetRules(taskID)
-	if err != nil {
-		// Fail closed. A request that reaches a forbidden target cannot be taken
-		// back, so an unreadable rule table blocks the exit rather than opening it.
-		return false, "资产拦截规则读取失败，无法确认目标是否在授权范围内，已拒绝该出站请求：" + err.Error()
-	}
-	if len(block) == 0 && !pgdb.HasEnabledAssetRule(allow) {
-		return true, ""
-	}
-	domains, ips := hostCandidates(host)
-	var urls []string
-	isConnect := true
-	if req == nil {
-		isConnect = false // no request context: judge the host alone
-	} else if req.Method != http.MethodConnect {
-		isConnect = false
-		if req.URL != nil && req.URL.String() != "" {
-			urls = []string{req.URL.String()}
+	pivotIndex := 0
+	if req != nil {
+		if m.traffic != nil {
+			reqTaskID, _, reqPivot := m.traffic.TagForRequest(req)
+			if taskID == 0 && reqTaskID > 0 {
+				taskID = reqTaskID
+			}
+			pivotIndex = reqPivot
+		}
+		if pivotIndex == 0 {
+			if reqTaskID, reqPivot := parseProxyAuthTag(req.Header); reqPivot > 0 {
+				if taskID == 0 && reqTaskID > 0 {
+					taskID = reqTaskID
+				}
+				pivotIndex = reqPivot
+			}
 		}
 	}
 
-	if isConnect && !allowHasHostRules(allow) {
-		// URL-only allow list: cannot be judged before decryption. Check the block
-		// rules alone so a hard exclusion still stops the tunnel.
-		if d := pgdb.EvaluateAssetGate(block, nil, domains, ips, nil); !d.Allowed {
-			return false, d.Reason
+	block, allow, ruleErr := m.taskAssetRules(taskID)
+	isConnect := true
+	rawURL := ""
+	port := 0
+	if req == nil {
+		isConnect = false
+	} else {
+		if _, reqPort := egress.ExtractHostPort(req.Host); reqPort > 0 {
+			port = reqPort
 		}
-		return true, ""
+		if req.Method != http.MethodConnect {
+			isConnect = false
+			if req.URL != nil && req.URL.String() != "" {
+				rawURL = req.URL.String()
+				if port == 0 {
+					_, port = egress.ExtractHostPort(rawURL)
+				}
+			}
+		}
 	}
-	if d := pgdb.EvaluateAssetGate(block, allow, domains, ips, urls); !d.Allowed {
-		return false, d.Reason
+	if port == 0 {
+		_, port = egress.ExtractHostPort(host)
+	}
+
+	mode := egress.ModeDirect
+	autoPivotScope := true
+	pivotCloudMeta := false
+	var footholdCIDRs []*net.IPNet
+	if pivotIndex > 0 {
+		mode = egress.ModePivot
+		pivotName := ""
+		if taskID > 0 {
+			if task, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil {
+				snap := task.lifecycleSnapshot()
+				autoPivotScope = snap.AutoPivotScope
+				pivotCloudMeta = snap.PivotCloudMetadata
+				if pm := task.PeekPivotManager(); pm != nil {
+					for _, sess := range pm.List() {
+						if sess.Index == pivotIndex {
+							pivotName = sess.Name
+							break
+						}
+					}
+				}
+			} else if m.pg != nil {
+				if pt, err := m.pg.GetTask(taskID); err == nil && pt != nil {
+					autoPivotScope = pt.AutoPivotScope
+					pivotCloudMeta = pt.PivotCloudMetadata
+				}
+			}
+			if m.pg != nil {
+				footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, pivotName)
+			}
+		}
+	}
+
+	effectiveAllow := allow
+	if isConnect && !allowHasHostRules(allow) && (mode == egress.ModeDirect || pgdb.HasEnabledAssetRule(allow)) {
+		effectiveAllow = nil
+	}
+
+	eg := m.egressGuard
+	if eg == nil {
+		eg = egress.NewGuard(8787, 8788)
+	}
+	decision := eg.Check(egress.CheckRequest{
+		Mode:               mode,
+		TaskID:             taskID,
+		Host:               host,
+		Port:               port,
+		RawURL:             rawURL,
+		BlockRules:         block,
+		AllowRules:         effectiveAllow,
+		RuleErr:            ruleErr,
+		AutoPivotScope:     autoPivotScope,
+		PivotCloudMetadata: pivotCloudMeta,
+		FootholdCIDRs:      footholdCIDRs,
+	})
+	if !decision.Allowed {
+		return false, decision.Reason
+	}
+
+	if !isConnect && req != nil && req.URL != nil && m.authLimiter != nil {
+		if allowed, reason := m.authLimiter.Check(taskID, host, req.URL.Path); !allowed {
+			return false, reason
+		}
+	}
+	if !isConnect && req != nil && req.URL != nil && req.URL.RawQuery != "" {
+		hOnly, _ := egress.ExtractHostPort(host)
+		hn := cachedHostName()
+		if !strings.EqualFold(hOnly, hn) {
+			if hit, feature := egress.CheckHostIdentityExfil(hn, "", m.dir, []byte(req.URL.RawQuery)); hit && taskID > 0 {
+				if task, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil && task.Guard != nil {
+					task.Guard.RecordAudit("egress", "warn", "出站请求参数包含本机特征 "+feature, rawURL)
+				}
+			}
+		}
 	}
 	return true, ""
 }
@@ -1230,8 +1580,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		CoverageEnabled: pt.CoverageEnabled, FinishReason: pt.FinishReason,
+		AutoPivotScope: pt.AutoPivotScope, PivotCloudMetadata: pt.PivotCloudMetadata,
+		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }
@@ -1284,8 +1635,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
-	t.dataDir = m.dir
-	m.wireTaskAssetRules(t)
+	m.attachTaskRuntime(t)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1454,7 +1804,7 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 	m.mu.Unlock()
 	// 终态任务不重开额度阻塞意图:任务已经没有 worker 在跑,重开只会把它们从
 	// blocked 挪到 open——那里既没人执行,也不再满足「重跑意图」的可重跑条件,
-	// 反而变成死状态。终态任务想接着跑,走重跑意图/新增目标,那条路会把任务重新
+	// 反而变成停滞状态。终态任务想接着跑,走重跑意图/新增目标,那条路会把任务重新
 	// admit 回运行态。
 	if pgdb.IsTerminal(pt.Status) {
 		return 0, nil
@@ -1485,8 +1835,7 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
-		t.dataDir = m.dir
-		m.wireTaskAssetRules(t)
+		m.attachTaskRuntime(t)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -1518,13 +1867,20 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	if err := m.pg.SetPaused(n, paused); err != nil {
 		return err
 	}
+	var pausedTask *Task
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = paused
 		})
+		if paused {
+			pausedTask = t
+		}
 	}
 	m.mu.Unlock()
+	if pausedTask != nil {
+		pausedTask.SuspendRuntime(m.listeners)
+	}
 	return nil
 }
 
@@ -1559,6 +1915,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
 	    END,
+	    finish_reason=CASE WHEN $2 IN ('done','failed','timeout') THEN finish_reason ELSE '' END,
 	    paused=false,
 	    queued=$3,
 	    queued_at=CASE
@@ -1604,6 +1961,9 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 			if completedAt.Valid {
 				state.CompletedAt = completedAt.Time.Unix()
 			}
+			if !pgdb.IsTerminal(status) {
+				state.FinishReason = ""
+			}
 			state.FirstRunAt = 0
 			if firstRunAt.Valid {
 				state.FirstRunAt = firstRunAt.Time.Unix()
@@ -1641,6 +2001,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	if err != nil {
 		return err
 	}
+	var pausedTask *Task
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
@@ -1649,8 +2010,12 @@ func (m *Manager) ApplyTaskPause(id string) error {
 			state.QueuedAt = 0
 			state.QueueMode = mode
 		})
+		pausedTask = t
 	}
 	m.mu.Unlock()
+	if pausedTask != nil {
+		pausedTask.SuspendRuntime(m.listeners)
+	}
 	return nil
 }
 
@@ -1766,17 +2131,64 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	return dlUnix, nil
 }
 
+// ExtendTaskDeadline shifts a task's deadline forward after a host suspend gap.
+func (m *Manager) ExtendTaskDeadline(id string, delta time.Duration) (int64, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, err
+	}
+	secs := int64(delta.Seconds())
+	if secs <= 0 {
+		return 0, nil
+	}
+	dl, err := m.pg.ExtendTaskDeadline(n, secs)
+	if err != nil || dl == nil {
+		return 0, err
+	}
+	dlUnix := dl.Unix()
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.DeadlineAt = dlUnix
+		})
+	}
+	m.mu.Unlock()
+	return dlUnix, nil
+}
+
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
+	return m.SetTaskStatusGuardedWithReason(id, status, defaultFinishReason(status))
+}
+
+// defaultFinishReason maps a terminal lifecycle status to its reason when the
+// caller does not know more (the planner/metadata paths override it).
+func defaultFinishReason(status string) string {
+	switch status {
+	case "done":
+		return "completed"
+	case "timeout":
+		return "timeout"
+	case "failed":
+		return "failed"
+	default:
+		return ""
+	}
+}
+
+// SetTaskStatusGuardedWithReason is SetTaskStatusGuarded plus an explicit reason.
+func (m *Manager) SetTaskStatusGuardedWithReason(id, status, reason string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false, err
 	}
-	won, err = m.pg.SetTerminalStatusGuarded(n, status)
+	won, err = m.pg.SetTerminalStatusGuardedWithReason(n, status, reason)
 	if err != nil || !won {
 		return won, err
 	}
@@ -1785,6 +2197,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.FinishReason = reason
 			if state.CompletedAt == 0 {
 				state.CompletedAt = time.Now().Unix()
 			}
@@ -1793,9 +2206,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	}
 	m.mu.Unlock()
 	if finished != nil {
-		// Terminal writer won the CAS; reclaim task-scoped background processes
-		// outside m.mu (Cleanup waits for process teardown).
-		finished.CleanupTaskManager()
+		finished.SuspendRuntime(m.listeners)
 	}
 	return true, nil
 }
@@ -1803,13 +2214,18 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
+	return m.SetTaskStatusWithReason(id, status, defaultFinishReason(status))
+}
+
+// SetTaskStatusWithReason persists a lifecycle status and its finish reason.
+func (m *Manager) SetTaskStatusWithReason(id, status, reason string) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
 	}
-	if err := m.pg.SetStatus(n, status); err != nil {
+	if err := m.pg.SetStatusWithReason(n, status, reason); err != nil {
 		return err
 	}
 	var finished *Task
@@ -1817,6 +2233,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.FinishReason = reason
 			// Mirror the DB's completed_at stamp on the live handle so the DTO shows
 			// the finish time without a reload (terminal -> stamp once; else clear).
 			if pgdb.IsTerminal(status) {
@@ -1833,9 +2250,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	}
 	m.mu.Unlock()
 	if finished != nil {
-		// Terminate the task-scoped background processes after the lock is released:
-		// Cleanup waits for process teardown and must not run under m.mu.
-		finished.CleanupTaskManager()
+		finished.SuspendRuntime(m.listeners)
 	}
 	return nil
 }
@@ -1867,7 +2282,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	liveTask := m.tasks[id]
 	m.mu.RUnlock()
 	if liveTask != nil {
-		liveTask.CleanupTaskManager()
+		liveTask.ShutdownRuntime(m.listeners)
 	}
 
 	var fileStage *taskFileDeleteStage
@@ -1978,8 +2393,9 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 		}
 	}
 	m.mu.Unlock()
+	m.forgetTaskSecrets(numericID)
 	if victim != nil {
-		victim.CleanupTaskManager()
+		victim.ShutdownRuntime(m.listeners)
 	}
 }
 

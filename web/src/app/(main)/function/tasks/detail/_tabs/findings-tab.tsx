@@ -50,6 +50,10 @@ function Row({
   onStatus: (f: Finding, next: FindingStatus) => void;
 }) {
   const [open, setOpen] = React.useState(false);
+  const triageRefs = f.triage_refs?.filter(Boolean) ?? [];
+  const showLegacyMissingRefs =
+    triageRefs.length === 0 && (f.triage_state === "confirmed" || (!f.triage_state && f.status === "confirmed"));
+  const triageReason = f.triage_reason?.trim() ?? "";
   return (
     <div className="border-b last:border-b-0">
       <div className="flex w-full items-center gap-3 px-4 py-3 text-sm hover:bg-accent/40">
@@ -65,6 +69,9 @@ function Row({
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium">{findingLabel(f)}</span>
+              {f.triage_state && f.triage_state !== "confirmed" && (
+                <StatusBadge domain="triage" value={f.triage_state} className="shrink-0" />
+              )}
               {f.inherited && f.source_task_id && (
                 <Badge variant="outline" className="shrink-0">
                   来源 #{f.source_task_id} · 只读
@@ -72,6 +79,23 @@ function Row({
               )}
             </div>
             <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
+            {(triageRefs.length > 0 || showLegacyMissingRefs || triageReason) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+                {triageRefs.length > 0 ? (
+                  triageRefs.slice(0, 4).map((ref) => (
+                    <Badge key={ref} variant="outline" className="px-1.5 py-0 font-mono text-[11px] font-normal">
+                      {ref}
+                    </Badge>
+                  ))
+                ) : showLegacyMissingRefs ? (
+                  <span className="text-muted-foreground">来源未留存</span>
+                ) : null}
+                {triageRefs.length > 4 && (
+                  <span className="text-muted-foreground tabular-nums">+{triageRefs.length - 4}</span>
+                )}
+                {triageReason && <span className="truncate text-muted-foreground">{triageReason}</span>}
+              </div>
+            )}
           </div>
         </button>
         <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
@@ -127,6 +151,23 @@ function Row({
       </div>
       {open && (
         <div className="bg-muted/30 px-4 pb-4 pl-11">
+          {(triageRefs.length > 0 || showLegacyMissingRefs || triageReason) && (
+            <div className="mb-3 flex flex-col gap-1.5 pt-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="font-medium text-muted-foreground">核验来源</span>
+                {triageRefs.length > 0 ? (
+                  triageRefs.map((ref) => (
+                    <Badge key={ref} variant="outline" className="font-mono text-[11px] font-normal">
+                      {ref}
+                    </Badge>
+                  ))
+                ) : showLegacyMissingRefs ? (
+                  <span className="text-muted-foreground">来源未留存</span>
+                ) : null}
+              </div>
+              {triageReason && <p className="text-xs text-muted-foreground">{triageReason}</p>}
+            </div>
+          )}
           <div className="mb-1 text-xs font-medium text-muted-foreground">证据 / PoC</div>
           <pre className="overflow-auto rounded-md border bg-background p-3 font-mono text-xs whitespace-pre-wrap">
             {f.evidence}

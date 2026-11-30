@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -439,5 +440,98 @@ func TestSearchScopeDefaultsToTask(t *testing.T) {
 	out = call(context.Background(), map[string]any{"host": "shared.test"})
 	if !strings.Contains(out, "/mine") || !strings.Contains(out, "/theirs") {
 		t.Fatalf("unscoped search must return both tasks: %s", out)
+	}
+}
+
+// TestPivotTagParsingAndFormatting covers the optional _p<index> component:
+// t12_i34_p2 must round-trip, while every existing form keeps its meaning.
+func TestPivotTagParsingAndFormatting(t *testing.T) {
+	tag, ok := parseTagCredential("t12_i34_p2")
+	if !ok || tag.TaskID != 12 || tag.IntentID != 34 || tag.PivotIndex != 2 {
+		t.Fatalf("parseTagCredential(t12_i34_p2) = %+v,%v", tag, ok)
+	}
+	basic := http.Header{proxyAuthHeader: []string{
+		"Basic " + base64.StdEncoding.EncodeToString([]byte("artex:t12_i34_p2")),
+	}}
+	if got, ok := tagFromProxyAuth(basic); !ok || got.PivotIndex != 2 {
+		t.Fatalf("tagFromProxyAuth pivot = %+v,%v", got, ok)
+	}
+	if _, ok := parseTagCredential("t12_i34_px"); ok {
+		t.Fatal("a non-numeric pivot must not parse")
+	}
+
+	if got := TagCredential(12, 34); got != "t12_i34" {
+		t.Fatalf("TagCredential = %q", got)
+	}
+	if got := TagCredentialWithPivot(12, 34, 2); got != "t12_i34_p2" {
+		t.Fatalf("TagCredentialWithPivot(2) = %q", got)
+	}
+	if got := TagCredentialWithPivot(12, 34, 0); got != "t12_i34" {
+		t.Fatalf("TagCredentialWithPivot(0) = %q", got)
+	}
+	if got := ProxyURLWithPivot("http://127.0.0.1:8788", 12, 34, 2); got != "http://artex:t12_i34_p2@127.0.0.1:8788" {
+		t.Fatalf("ProxyURLWithPivot = %q", got)
+	}
+	if got := ProxyURLWithTag("http://127.0.0.1:8788", 12, 34); got != "http://artex:t12_i34@127.0.0.1:8788" {
+		t.Fatalf("ProxyURLWithTag changed: %q", got)
+	}
+
+	tr := &Traffic{}
+	req := httptest.NewRequest("GET", "http://target.test/", nil)
+	req.Header.Set(proxyAuthHeader, "Basic "+base64.StdEncoding.EncodeToString([]byte("artex:t7_i8_p3")))
+	if task, intent, pivot := tr.TagForRequest(req); task != 7 || intent != 8 || pivot != 3 {
+		t.Fatalf("TagForRequest(header) = (%d,%d,%d)", task, intent, pivot)
+	}
+	tr.setAddrTag("10.0.0.9:5555", exchangeTag{TaskID: 4, IntentID: 5, PivotIndex: 6})
+	req2 := httptest.NewRequest("GET", "http://target.test/", nil)
+	req2.RemoteAddr = "10.0.0.9:5555"
+	if task, intent, pivot := tr.TagForRequest(req2); task != 4 || intent != 5 || pivot != 6 {
+		t.Fatalf("TagForRequest(addr) = (%d,%d,%d)", task, intent, pivot)
+	}
+}
+
+// TestRecordRawExchangePreservesRawPath proves a raw exchange with an unescaped,
+// unusual request-target is stored verbatim and stays searchable.
+func TestRecordRawExchangePreservesRawPath(t *testing.T) {
+	tr, _ := openTraffic(t)
+	rawReq := []byte("GET //admin/..;/secret HTTP/1.1\r\nHost: target.test\r\nX-Raw: one\r\n\r\n")
+	rawResp := []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+
+	id, err := tr.RecordRawExchange(12, 34, "http://target.test//admin/..;/secret", rawReq, rawResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(id, "traffic:") {
+		t.Fatalf("RecordRawExchange id = %q, want traffic:<id>", id)
+	}
+	req, resp, err := tr.Get(strings.TrimPrefix(id, "traffic:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(req, "GET //admin/..;/secret HTTP/1.1") || !strings.Contains(req, "X-Raw: one") {
+		t.Fatalf("raw request not preserved:\n%s", req)
+	}
+	if !strings.Contains(resp, "HTTP 200") || !strings.Contains(resp, "ok") {
+		t.Fatalf("raw response not preserved:\n%s", resp)
+	}
+
+	rows, err := tr.query(queryFilter{Host: "target.test", TaskID: 12, IntentID: 34}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !strings.Contains(rows[0].URL, "//admin/..;/secret") {
+		t.Fatalf("raw exchange not searchable by host/tag: %+v", rows)
+	}
+	rows, err = tr.query(queryFilter{Host: "target.test", BodyContains: "..;/secret"}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("raw path not in full-text index: %+v", rows)
+	}
+
+	tr.SetRecording(false)
+	if got, err := tr.RecordRawExchange(12, 34, "http://target.test/x", rawReq, rawResp); err != nil || got != "" {
+		t.Fatalf("recording off: (%q,%v), want empty and nil", got, err)
 	}
 }

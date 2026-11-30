@@ -81,9 +81,10 @@ func TestUpsertIP(t *testing.T) {
 	defer d.Close()
 
 	id1, err := av2.UpsertIP(UpsertIPReq{
-		IP:        "192.168.10.5",
-		OpenPorts: []PortService{{Port: 22, Service: "ssh"}, {Port: 80, Service: "http"}},
-		TaskID:    1,
+		IP:          "192.168.10.5",
+		OpenPorts:   []PortService{{Port: 22, Service: "ssh"}, {Port: 80, Service: "http"}},
+		TaskID:      1,
+		NetworkZone: "global",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -99,9 +100,10 @@ func TestUpsertIP(t *testing.T) {
 
 	// append another port via UpsertIP (merge)
 	id2, err := av2.UpsertIP(UpsertIPReq{
-		IP:        "192.168.10.5",
-		OpenPorts: []PortService{{Port: 443, Service: "https"}},
-		TaskID:    2,
+		IP:          "192.168.10.5",
+		OpenPorts:   []PortService{{Port: 443, Service: "https"}},
+		TaskID:      2,
+		NetworkZone: "global",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -403,6 +405,7 @@ func TestUpsertOtherService(t *testing.T) {
 		Port:        22,
 		ServiceName: "ssh",
 		TaskID:      1,
+		NetworkZone: "global",
 	})
 	if err != nil {
 		t.Fatal(err)

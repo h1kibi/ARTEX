@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -307,6 +308,89 @@ func TestPassthroughHostStillBlockedByEgressGate(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if got := conns.Load(); got != 0 {
 		t.Fatalf("blocked target received %d TCP connections, want 0", got)
+	}
+}
+
+// TestTagBridgeSetPivotHotSwitch proves a running bridge can switch its pivot
+// without restarting the listener: the client keeps the same proxy URL, the next
+// request is dialed through the newly selected pivot, and the previous one went
+// direct.
+func TestTagBridgeSetPivotHotSwitch(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "target-body")
+	}))
+	defer target.Close()
+
+	socks := startTestSocks5(t, "u4", "p4")
+
+	addr := freeLoopbackAddr(t)
+	tr, err := Open(t.TempDir(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	var mu sync.Mutex
+	var seenPivots []int
+	tr.SetPivotResolver(func(task, intent int64, pivot int) (*url.URL, error) {
+		mu.Lock()
+		seenPivots = append(seenPivots, pivot)
+		mu.Unlock()
+		if task != 51 || intent != 9 || pivot != 2 {
+			return nil, fmt.Errorf("unexpected pivot tag %d/%d/%d", task, intent, pivot)
+		}
+		return url.Parse(socks.URL())
+	})
+	go func() { _ = tr.Start() }()
+	waitListening(t, addr)
+
+	bridge, err := StartTagBridge(addr, 51, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	client := mitmClient(t, tr, bridge.ProxyURL())
+	before := bridge.ProxyURL()
+
+	viaLocalhost := func(rawURL string) string {
+		return strings.Replace(rawURL, "127.0.0.1", "localhost", 1)
+	}
+	get := func(path string) {
+		t.Helper()
+		resp, err := client.Get(viaLocalhost(target.URL + path))
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "target-body") {
+			t.Fatalf("GET %s: %d %q", path, resp.StatusCode, body)
+		}
+	}
+
+	get("/before")
+	if got := socks.dialed(); len(got) != 0 {
+		t.Fatalf("pivot 0 request went through a pivot: %v", got)
+	}
+
+	bridge.SetPivot(2)
+	get("/after")
+	if bridge.ProxyURL() != before {
+		t.Fatalf("listener address changed from %s to %s", before, bridge.ProxyURL())
+	}
+	_, port, err := net.SplitHostPort(target.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := net.JoinHostPort("localhost", port)
+	dialed := socks.dialed()
+	if len(dialed) != 1 || dialed[expected] == 0 {
+		t.Fatalf("p2 request did not use the pivot: %v, want %s", dialed, expected)
+	}
+	mu.Lock()
+	pivots := append([]int(nil), seenPivots...)
+	mu.Unlock()
+	if len(pivots) != 1 || pivots[0] != 2 {
+		t.Fatalf("resolver saw pivots %v, want [2]", pivots)
 	}
 }
 

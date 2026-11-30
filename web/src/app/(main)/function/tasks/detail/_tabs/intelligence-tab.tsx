@@ -13,28 +13,54 @@ import {
   FingerprintIcon,
   FlaskConicalIcon,
   GitBranchIcon,
+  KeyRoundIcon,
   Link2Icon,
   NetworkIcon,
+  PlusIcon,
   RouteIcon,
+  ServerIcon,
+  Trash2Icon,
   ShieldCheckIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { StatusBadge } from "@/components/status-badge";
 import { api } from "@/lib/api";
 import type {
+  CredentialKind,
+  CredentialMatchDTO,
   EvidenceRef,
   EvidenceResponse,
   InformationNode,
   InformationResponse,
+  TaskCredential,
+  TaskFoothold,
+  TaskPivotDTO,
   TaskRoute,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -554,11 +580,496 @@ function Availability({ ref_ }: { ref_: EvidenceRef }) {
   );
 }
 
+function fmtPivotBytes(bytes?: number) {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const CREDENTIAL_KINDS: { value: CredentialKind; label: string }[] = [
+  { value: "password", label: "口令 (password)" },
+  { value: "token", label: "令牌 (token)" },
+  { value: "cookie", label: "Cookie (cookie)" },
+  { value: "ssh_key", label: "SSH 私钥 (ssh_key)" },
+  { value: "hash", label: "哈希 (hash)" },
+];
+
+function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds: TaskFoothold[] }) {
+  return (
+    <div className="flex flex-col gap-4">
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <NetworkIcon className="size-4" /> 跳板会话
+            <span className="text-muted-foreground font-normal tabular-nums">{pivots.length}</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="p-0">
+          {pivots.length === 0 ? (
+            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无活跃跳板会话</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>名称</TableHead>
+                  <TableHead>模式</TableHead>
+                  <TableHead>上级通道</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>RTT</TableHead>
+                  <TableHead>连接 (活跃/总计)</TableHead>
+                  <TableHead>流量 (上/下行)</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {pivots.map((p) => (
+                  <TableRow key={p.id || p.name}>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-xs font-medium">{p.name}</span>
+                        <span className="text-muted-foreground font-mono text-[11px]">#p{p.index}</span>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Chip mono>{p.mode}</Chip>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{p.via_pivot || "直连"}</TableCell>
+                    <TableCell>
+                      <StatusBadge domain="foothold" value={p.degraded ? "degraded" : p.healthy ? "active" : "lost"} dot />
+                    </TableCell>
+                    <TableCell className="font-mono text-xs tabular-nums">
+                      {p.rtt_ms > 0 ? `${p.rtt_ms} ms` : "—"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs tabular-nums">
+                      {p.active_connections} / {p.total_connections}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground font-mono text-xs tabular-nums">
+                      {fmtPivotBytes(p.bytes_up)} / {fmtPivotBytes(p.bytes_down)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <ServerIcon className="size-4" /> 立足点
+            <span className="text-muted-foreground font-normal tabular-nums">{footholds.length}</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="p-0">
+          {footholds.length === 0 ? (
+            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无已登记立足点</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>资产</TableHead>
+                  <TableHead>类型</TableHead>
+                  <TableHead>权限</TableHead>
+                  <TableHead>关联跳板</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>可达私网 CIDR</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {footholds.map((f) => (
+                  <TableRow key={f.id}>
+                    <TableCell className="font-mono text-xs">#{f.asset_id}</TableCell>
+                    <TableCell>
+                      <Chip mono>{f.kind}</Chip>
+                    </TableCell>
+                    <TableCell>
+                      <Chip mono>{f.privilege}</Chip>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{f.pivot_name || "—"}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5">
+                        <StatusBadge domain="foothold" value={f.state} dot />
+                        {f.health_note ? (
+                          <span className="text-muted-foreground max-w-44 truncate text-xs" title={f.health_note}>
+                            {f.health_note}
+                          </span>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {f.internal_nics.length === 0 ? (
+                        <span className="text-muted-foreground text-xs">—</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {f.internal_nics.map((nic) => (
+                            <Badge
+                              key={`${nic.cidr}-${nic.iface}-${nic.ip}`}
+                              variant="outline"
+                              className="font-mono text-[11px] font-normal"
+                              title={[nic.iface, nic.ip, nic.source].filter(Boolean).join(" · ")}
+                            >
+                              {nic.cidr}
+                              {nic.iface ? ` (${nic.iface})` : ""}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function CredentialsPanel({
+  taskId,
+  credentials,
+  matches,
+  onReload,
+}: {
+  taskId: string;
+  credentials: TaskCredential[];
+  matches: CredentialMatchDTO[];
+  onReload: () => Promise<void>;
+}) {
+  const [addOpen, setAddOpen] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [role, setRole] = React.useState("user");
+  const [kind, setKind] = React.useState<CredentialKind>("password");
+  const [username, setUsername] = React.useState("");
+  const [secret, setSecret] = React.useState("");
+  const [protocol, setProtocol] = React.useState("");
+  const [endpoint, setEndpoint] = React.useState("");
+  const [deleteTarget, setDeleteTarget] = React.useState<TaskCredential | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
+
+  const matchMap = React.useMemo(() => {
+    const map = new Map<number, { assetIds: number[]; fingerprints: string[] }>();
+    for (const m of matches) {
+      const existing = map.get(m.credential_id) ?? { assetIds: [], fingerprints: [] };
+      for (const aid of m.target_asset_ids ?? []) {
+        if (!existing.assetIds.includes(aid)) existing.assetIds.push(aid);
+      }
+      if (m.fingerprint && !existing.fingerprints.includes(m.fingerprint)) {
+        existing.fingerprints.push(m.fingerprint);
+      }
+      map.set(m.credential_id, existing);
+    }
+    return map;
+  }, [matches]);
+
+  const resetForm = () => {
+    setRole("user");
+    setKind("password");
+    setUsername("");
+    setSecret("");
+    setProtocol("");
+    setEndpoint("");
+  };
+
+  const submitAdd = async () => {
+    if (!role.trim() || !secret.trim()) return;
+    setSubmitting(true);
+    try {
+      await api.addTaskCredential(taskId, {
+        role: role.trim(),
+        kind,
+        username: username.trim(),
+        secret,
+        protocol: protocol.trim(),
+        endpoint: endpoint.trim(),
+      });
+      resetForm();
+      setAddOpen(false);
+      toast.success("已录入凭据");
+      await onReload();
+    } catch (e) {
+      toast.error("录入失败：" + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await api.deleteTaskCredential(taskId, deleteTarget.id);
+      setDeleteTarget(null);
+      toast.success("已删除凭据");
+      await onReload();
+    } catch (e) {
+      toast.error("删除失败：" + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const multilineSecret = kind === "ssh_key" || kind === "cookie";
+
+  return (
+    <>
+      <Card>
+        <CardHeader className="flex-row items-center justify-between gap-2 space-y-0 pb-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <KeyRoundIcon className="size-4" /> 凭据账本
+            <span className="text-muted-foreground font-normal tabular-nums">{credentials.length}</span>
+          </CardTitle>
+          <Button size="sm" onClick={() => setAddOpen(true)}>
+            <PlusIcon className="size-3.5" />
+            录入凭据
+          </Button>
+        </CardHeader>
+        <CardContent className="p-0">
+          {credentials.length === 0 ? (
+            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无任务凭据</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>账号</TableHead>
+                  <TableHead>角色 / 类型</TableHead>
+                  <TableHead>协议</TableHead>
+                  <TableHead>登录地址</TableHead>
+                  <TableHead>掩码摘要</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>配对目标</TableHead>
+                  <TableHead className="w-16" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {credentials.map((c) => {
+                  const pair = matchMap.get(c.id);
+                  const targetCount = pair?.assetIds.length ?? 0;
+                  return (
+                    <TableRow key={c.id}>
+                      <TableCell className="font-mono text-xs font-medium">{c.username || "—"}</TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span>{c.role}</span>
+                          <Chip mono>{c.kind}</Chip>
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{c.protocol || "—"}</TableCell>
+                      <TableCell className="max-w-60">
+                        <span className="block truncate font-mono text-xs" title={c.endpoint}>
+                          {c.endpoint || "—"}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <code className="text-muted-foreground rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                          {c.secret_hint || "***"}
+                        </code>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge domain="credentialHealth" value={c.health} dot />
+                          {c.fail_count > 0 ? (
+                            <span className="text-muted-foreground text-[11px] tabular-nums">
+                              失败 {c.fail_count}
+                            </span>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        {targetCount > 0 ? (
+                          <Badge
+                            variant="secondary"
+                            className="tabular-nums"
+                            title={[
+                              pair?.fingerprints.join(", "),
+                              pair?.assetIds.map((id) => `#${id}`).join(", "),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          >
+                            {targetCount} 个资产
+                          </Badge>
+                        ) : (
+                          <span className="text-muted-foreground text-xs tabular-nums">0</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => setDeleteTarget(c)}
+                          aria-label={`删除凭据 ${c.username || c.role}`}
+                        >
+                          <Trash2Icon className="size-3.5 text-destructive" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Dialog
+        open={addOpen}
+        onOpenChange={(next) => {
+          if (!submitting) {
+            setAddOpen(next);
+            if (!next) setSecret("");
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>录入凭据</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-3 py-2">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="cred-role" className="text-xs">
+                  角色
+                </Label>
+                <Input
+                  id="cred-role"
+                  value={role}
+                  onChange={(e) => setRole(e.target.value)}
+                  placeholder="admin / user"
+                  disabled={submitting}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">类型</Label>
+                <Select value={kind} onValueChange={(v) => setKind(v as CredentialKind)} disabled={submitting}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CREDENTIAL_KINDS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="cred-username" className="text-xs">
+                  账号
+                </Label>
+                <Input
+                  id="cred-username"
+                  className="font-mono text-xs"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="root / admin"
+                  disabled={submitting}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="cred-protocol" className="text-xs">
+                  协议
+                </Label>
+                <Input
+                  id="cred-protocol"
+                  className="font-mono text-xs"
+                  value={protocol}
+                  onChange={(e) => setProtocol(e.target.value)}
+                  placeholder="http / ssh / mysql"
+                  disabled={submitting}
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="cred-endpoint" className="text-xs">
+                登录地址
+              </Label>
+              <Input
+                id="cred-endpoint"
+                className="font-mono text-xs"
+                value={endpoint}
+                onChange={(e) => setEndpoint(e.target.value)}
+                placeholder="https://oa.internal/login 或 10.0.0.5:22"
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="cred-secret" className="text-xs">
+                密钥内容
+              </Label>
+              {multilineSecret ? (
+                <Textarea
+                  id="cred-secret"
+                  className="font-mono text-xs"
+                  rows={4}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  disabled={submitting}
+                />
+              ) : (
+                <Input
+                  id="cred-secret"
+                  type="password"
+                  className="font-mono text-xs"
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  disabled={submitting}
+                />
+              )}
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAddOpen(false)} disabled={submitting}>
+              取消
+            </Button>
+            <Button onClick={() => void submitAdd()} disabled={submitting || !role.trim() || !secret.trim()}>
+              {submitting ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(next) => !next && !deleting && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除凭据 #{deleteTarget?.id}？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget ? `移除账号「${deleteTarget.username || deleteTarget.role}」的任务凭据记录。` : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deleting}
+              onClick={(e) => {
+                e.preventDefault();
+                void confirmDelete();
+              }}
+            >
+              {deleting ? "删除中…" : "确认删除"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
 export function IntelligenceTab({ taskId }: { taskId: string }) {
   const [routes, setRoutes] = React.useState<TaskRoute[]>([]);
   const [information, setInformation] = React.useState<InformationResponse | null>(null);
   const [summary, setSummary] = React.useState<InformationResponse | null>(null);
   const [evidence, setEvidence] = React.useState<EvidenceResponse | null>(null);
+  const [pivots, setPivots] = React.useState<TaskPivotDTO[]>([]);
+  const [footholds, setFootholds] = React.useState<TaskFoothold[]>([]);
+  const [credentials, setCredentials] = React.useState<TaskCredential[]>([]);
+  const [credMatches, setCredMatches] = React.useState<CredentialMatchDTO[]>([]);
   const [selectedRouteID, setSelectedRouteID] = React.useState<number | null>(null);
   // Route-tab detail selection and the information-graph route filter are two
   // different states: defaulting the filter to the first route hid every other
@@ -601,6 +1112,10 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     setInformation(null);
     setSummary(null);
     setEvidence(null);
+    setPivots([]);
+    setFootholds([]);
+    setCredentials([]);
+    setCredMatches([]);
     setSelectedRouteID(null);
     setInfoRouteID(null);
     setOpenNodeID(null);
@@ -657,6 +1172,30 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     }
   }, [taskId, markError, clearEndpointError]);
 
+  const loadPivots = React.useCallback(async () => {
+    try {
+      const p = await api.taskPivots(taskId);
+      if (currentTaskRef.current !== taskId) return;
+      setPivots(p.pivots);
+      setFootholds(p.footholds);
+      clearEndpointError("pivots");
+    } catch (err) {
+      if (currentTaskRef.current === taskId) markError("pivots", err);
+    }
+  }, [taskId, markError, clearEndpointError]);
+
+  const loadCredentials = React.useCallback(async () => {
+    try {
+      const c = await api.taskCredentials(taskId);
+      if (currentTaskRef.current !== taskId) return;
+      setCredentials(c.credentials);
+      setCredMatches(c.matches);
+      clearEndpointError("credentials");
+    } catch (err) {
+      if (currentTaskRef.current === taskId) markError("credentials", err);
+    }
+  }, [taskId, markError, clearEndpointError]);
+
   // Top stat cards stay task-wide even when the information list is filtered to
   // one route. limit=1 keeps this cheap: the response still carries exact counts.
   const loadSummary = React.useCallback(async () => {
@@ -676,8 +1215,14 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     endpointErrors.current = {};
     setError("");
     setLoading(true);
-    void Promise.allSettled([loadRoutes(), loadEvidence(), loadSummary()]).finally(() => setLoading(false));
-  }, [loadRoutes, loadEvidence, loadSummary, reloadTick]);
+    void Promise.allSettled([
+      loadRoutes(),
+      loadEvidence(),
+      loadSummary(),
+      loadPivots(),
+      loadCredentials(),
+    ]).finally(() => setLoading(false));
+  }, [loadRoutes, loadEvidence, loadSummary, loadPivots, loadCredentials, reloadTick]);
 
   // Information Graph reloads only when its own filters change.
   React.useEffect(() => {
@@ -689,11 +1234,13 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     const timer = setInterval(() => {
       void loadSummary();
       if (view === "routes") void loadRoutes();
+      else if (view === "pivots") void loadPivots();
+      else if (view === "credentials") void loadCredentials();
       else if (view === "information") void loadInformation();
       else void loadEvidence();
     }, 10000);
     return () => clearInterval(timer);
-  }, [view, loadRoutes, loadInformation, loadEvidence, loadSummary]);
+  }, [view, loadRoutes, loadPivots, loadCredentials, loadInformation, loadEvidence, loadSummary]);
 
   const selected = routes.find((route) => route.route_id === selectedRouteID) ?? routes[0] ?? null;
   const nodes = information?.nodes ?? [];
@@ -747,6 +1294,20 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
       <Tabs value={view} onValueChange={setView}>
         <TabsList>
           <TabsTrigger value="routes">路线</TabsTrigger>
+          <TabsTrigger value="pivots">
+            立足点与跳板
+            {pivots.length + footholds.length > 0 ? (
+              <span className="text-muted-foreground ml-1 text-xs tabular-nums">
+                {footholds.length || pivots.length}
+              </span>
+            ) : null}
+          </TabsTrigger>
+          <TabsTrigger value="credentials">
+            凭据账本
+            {credentials.length > 0 ? (
+              <span className="text-muted-foreground ml-1 text-xs tabular-nums">{credentials.length}</span>
+            ) : null}
+          </TabsTrigger>
           <TabsTrigger value="information">信息图</TabsTrigger>
           <TabsTrigger value="evidence">证据</TabsTrigger>
         </TabsList>
@@ -800,6 +1361,27 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
                 </CardContent>
               </Card>
             </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="pivots" className="mt-3">
+          {loading && pivots.length === 0 && footholds.length === 0 ? (
+            <Skeleton className="h-44 w-full" />
+          ) : (
+            <PivotsPanel pivots={pivots} footholds={footholds} />
+          )}
+        </TabsContent>
+
+        <TabsContent value="credentials" className="mt-3">
+          {loading && credentials.length === 0 ? (
+            <Skeleton className="h-44 w-full" />
+          ) : (
+            <CredentialsPanel
+              taskId={taskId}
+              credentials={credentials}
+              matches={credMatches}
+              onReload={loadCredentials}
+            />
           )}
         </TabsContent>
 

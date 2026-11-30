@@ -99,13 +99,19 @@ func isLiveIntent(n cgNode) bool {
 // only fact and settled intent; finding/goal/hint/begin/digest never fold).
 func foldableKind(k string) bool { return k == db.KindIntent || k == db.KindFact }
 
-// foldableNode adds the route rule: an active Route's checkpoint is the handoff
-// source for the next Planner round and stays hot. A settled route's older
-// checkpoints may fold like any other fact; their references survive in the
-// digest payload.
+// foldableNode reports whether a node may enter a cold digest: protected nodes
+// (active-route checkpoints and zero-yield settled intents) and failed/incomplete
+// terminal intents (blocked/exhausted/stopped) stay directly visible to the
+// Planner; older checkpoints on settled routes may fold while keeping references.
 func foldableNode(n cgNode) bool {
 	if n.Protected {
 		return false
+	}
+	if n.Kind == db.KindIntent {
+		switch n.State {
+		case "blocked", "exhausted", "stopped":
+			return false
+		}
 	}
 	return foldableKind(n.Kind)
 }

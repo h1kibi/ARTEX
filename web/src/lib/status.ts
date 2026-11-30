@@ -78,8 +78,10 @@ const finding: Record<string, StatusMeta> = {
 
 // 自动分诊结论，与人工处置的 finding 状态分开展示。
 const triage: Record<string, StatusMeta> = {
+  confirmed: { label: "已核验", tone: "green" },
   verifying: { label: "复核中", tone: "blue" },
   rejected: { label: "未通过", tone: "slate" },
+  stale: { label: "已失效", tone: "amber" },
 };
 
 const engine: Record<string, StatusMeta> = {
@@ -93,6 +95,36 @@ const goal: Record<string, StatusMeta> = {
   open: { label: "进行中", tone: "blue" },
   met: { label: "已达成", tone: "green" },
   abandoned: { label: "已放弃", tone: "slate" },
+};
+
+const goalStatus: Record<string, StatusMeta> = {
+  met: { label: "目标已达成", tone: "green" },
+  partial: { label: "部分达成", tone: "amber" },
+  unmet: { label: "未达成", tone: "slate" },
+  not_applicable: { label: "不适用", tone: "neutral" },
+};
+
+const finishReason: Record<string, StatusMeta> = {
+  completed: { label: "正常完成", tone: "green" },
+  timeout: { label: "时限到期", tone: "amber" },
+  budget_exhausted: { label: "预算耗尽", tone: "violet" },
+  user_stopped: { label: "人工停止", tone: "slate" },
+  manual_finish: { label: "人工收尾", tone: "blue" },
+  failed: { label: "执行故障", tone: "red" },
+  unknown: { label: "未知", tone: "neutral" },
+};
+
+const foothold: Record<string, StatusMeta> = {
+  active: { label: "正常", tone: "green" },
+  degraded: { label: "降级", tone: "amber" },
+  lost: { label: "断开", tone: "red" },
+};
+
+const credentialHealth: Record<string, StatusMeta> = {
+  ok: { label: "已验证", tone: "green" },
+  unknown: { label: "待验证", tone: "slate" },
+  failed: { label: "冷却中", tone: "amber" },
+  locked: { label: "已冻结", tone: "red" },
 };
 
 // Route lifecycle is a projection of intent states; reuse the same color
@@ -126,8 +158,7 @@ const node: Record<string, StatusMeta> = {
   tombstoned: { label: "废弃", tone: "neutral" },
 };
 
-// 推送投递状态。sending 用 blue 而不是 amber：它不是「有问题」，
-// 而是「已被领取、正在发」，与 pending 的等待语义要能区分开。
+// 推送投递状态。sending 使用 blue，表示已被领取并正在发送，与 pending 的等待语义区分。
 const delivery: Record<string, StatusMeta> = {
   pending: { label: "待发送", tone: "amber" },
   sending: { label: "发送中", tone: "blue" },
@@ -144,6 +175,10 @@ const maps = {
   triage,
   engine,
   goal,
+  goalStatus,
+  finishReason,
+  foothold,
+  credentialHealth,
   route,
   routeAutonomy,
   audit,

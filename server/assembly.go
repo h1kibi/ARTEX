@@ -11,6 +11,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/skill"
@@ -123,7 +124,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
-			extra = append(extra, ht...)
+			extra = append(extra, wrapUntrustedHostTools(ht)...)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
 					continue // only defer names this agent is actually bound to
@@ -190,6 +191,10 @@ func seedPrompts(pg *db.DB) {
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
 	wireHTTPConfigFor(m)
+	wireTaskRuntimeFor(m)
+	actool.ProcessBinder = func(pid int) (func(), error) {
+		return toolguard.BindProcess(pid, toolguard.Limits{MaxMemoryBytes: 2 << 30, MaxProcesses: 64})
+	}
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
@@ -236,14 +241,14 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 		out := tools[:0:0]
 		for _, t := range tools {
 			row, known := byKey[t.Name()]
-			if !known { // MCP/skill/host tool: no row → untouched
-				out = append(out, t)
+			if !known {
+				out = append(out, wrapUntrustedHostTool(t))
 				continue
 			}
 			if !row.Enabled || !contains(row.Agents, agentKey) {
-				continue // disabled globally or not bound to this agent → drop
+				continue
 			}
-			out = append(out, resolve(t, row))
+			out = append(out, resolve(wrapUntrustedHostTool(t), row))
 		}
 		// inject: domain tools bound to this agent in the DB but absent from the
 		// incoming list. Covers agents (Auto, custom) whose base only has DefaultTools
@@ -332,8 +337,14 @@ func wireHTTPConfigFor(m *Manager) {
 	agent.HTTPConfigFor = func(ctx context.Context) agent.HTTPRequestConfig {
 		ri := agent.RunInfoFrom(ctx)
 		cfg := agent.HTTPRequestConfig{
-			Proxy:  traffic.ProxyURLWithTag(m.ProxyAddr(), ri.TaskID, ri.IntentID),
-			CACert: m.ProxyCACert(),
+			Proxy:       traffic.ProxyURLWithTag(m.ProxyAddr(), ri.TaskID, ri.IntentID),
+			CACert:      m.ProxyCACert(),
+			Egress:      m.egressGuard,
+			AuthLimiter: m.authLimiter,
+			RawRecorder: m.rawTrafficRecorder(),
+			OnResponse:  m.httpResponseRecorder(ri.TaskID),
+			WorkDir:     m.dir,
+			OnExfil:     m.httpExfilRecorder(ri.TaskID),
 		}
 		if ri.TaskID > 0 {
 			taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(ri.TaskID, 10))
@@ -342,9 +353,23 @@ func wireHTTPConfigFor(m *Manager) {
 			if ri.IntentID > 0 {
 				cfg.ArtifactDir = filepath.Join(taskDir, "i"+strconv.FormatInt(ri.IntentID, 10))
 			}
+			if task, ok := m.Task(strconv.FormatInt(ri.TaskID, 10)); ok && task != nil {
+				cfg.Pivots = task.PivotManager()
+			}
+			if m.pg != nil {
+				cfg.FootholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(ri.TaskID, "")
+			}
 		}
 		return cfg
 	}
+}
+
+func wireTaskRuntimeFor(m *Manager) {
+	if m == nil {
+		agent.TaskRuntimeFor = nil
+		return
+	}
+	agent.TaskRuntimeFor = m.taskRuntimeFor
 }
 
 func contains(ss []string, v string) bool {
@@ -372,6 +397,26 @@ func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
 	}
 	serverTS := agent.NewToolSet(nil, "")
 	serverTS.SetAssetStore(as, as.Companies())
+	reg := make(map[string]actool.CoreTool)
+	for _, t := range serverTS.AllDomainTools() {
+		reg[t.Name()] = t
+	}
+	return reg
+}
+
+func buildDomainRegWithManager(m *Manager) map[string]actool.CoreTool {
+	if m == nil || m.Assets() == nil {
+		return nil
+	}
+	as := m.Assets()
+	serverTS := agent.NewToolSet(nil, "")
+	serverTS.SetAssetStore(as, as.Companies())
+	serverTS.SetEgressGuard(m.egressGuard)
+	serverTS.SetAuthLimiter(m.authLimiter)
+	serverTS.SetRawTrafficRecorder(m.rawTrafficRecorder())
+	serverTS.SetListenerManager(m.listeners)
+	serverTS.SetCredentialService(m.credService())
+	serverTS.SetFootholdStore(m.footholdStore())
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
 		reg[t.Name()] = t

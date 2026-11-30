@@ -1,0 +1,596 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/internal/toolguard"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+const (
+	pythonExecMaxCaptureBytes = 1 << 20
+	pythonExecInlineRunes     = 12000
+	pythonExecDefaultTimeout  = 30000
+	pythonExecMaxTimeout      = 300000
+	pythonExecMinTimeout      = 1000
+)
+
+// taskRoot returns the task-level working directory set by the engine. Worker
+// runs register the intent directory first and the task directory last; planner
+// runs register only the task directory. The last non-empty root is therefore
+// the task root both callers share.
+func (t *ToolSet) taskRoot() string {
+	for i := len(t.artifactRoots) - 1; i >= 0; i-- {
+		if root := strings.TrimSpace(t.artifactRoots[i]); root != "" {
+			return root
+		}
+	}
+	return ""
+}
+
+// pythonExec runs a Python script without a shell. Code is written to
+// shared/exec and removed after the run; file mode resolves a path inside the
+// task directory or its shared/ subtree.
+func (t *ToolSet) pythonExec() actool.CoreTool {
+	return writeTool("python_exec", "直接执行 Python 3 脚本，不经过 PowerShell 或 Bash，因此代码里的引号、反斜杠和换行不需要为 shell 转义。code 与 file 二选一；脚本可放在 shared/scripts/ 下复用。工作目录默认任务根目录，可通过 cwd 指定任务内的子目录。输出合并 stdout/stderr，超过 12000 字符时完整内容写入 shared/evidence/ 并返回 artifact 指针，用 read_output 按行读取。超时或结束后回收整个子进程树。",
+		obj(map[string]any{
+			"code":       str("Python 源码；与 file 二选一"),
+			"file":       str("脚本路径，相对于任务目录或 shared/；与 code 二选一"),
+			"args":       strArr("传给脚本的命令行参数"),
+			"stdin":      str("写入子进程标准输入的内容（可选）"),
+			"timeout_ms": intp("执行超时毫秒数，默认 30000，范围 1000-300000"),
+			"cwd":        str("工作目录，必须是任务目录内的相对子目录（可选）"),
+			"pivot":      str("跳板名称（可选）：为该进程注入 socks5h 代理变量"),
+			"env":        map[string]any{"type": "object", "description": "额外的环境变量（可选）"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Code      string            `json:"code"`
+				File      string            `json:"file"`
+				Args      []string          `json:"args"`
+				Stdin     string            `json:"stdin"`
+				TimeoutMS int               `json:"timeout_ms"`
+				Cwd       string            `json:"cwd"`
+				Pivot     string            `json:"pivot"`
+				Env       map[string]string `json:"env"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("python_exec 参数不是合法 JSON：" + err.Error()), nil
+			}
+			root := t.taskRoot()
+			if root == "" {
+				return actool.Errorf("python_exec 需要任务工作目录；当前上下文没有任务目录（请在任务内的 worker 或规划轮次调用）"), nil
+			}
+			if err := ensureSharedDirs(root); err != nil {
+				return actool.Errorf("准备任务共享目录失败：" + err.Error()), nil
+			}
+
+			timeout := a.TimeoutMS
+			if timeout == 0 {
+				timeout = pythonExecDefaultTimeout
+			}
+			if timeout < pythonExecMinTimeout || timeout > pythonExecMaxTimeout {
+				return actool.Errorf(fmt.Sprintf("timeout_ms 取值范围为 %d-%d 毫秒", pythonExecMinTimeout, pythonExecMaxTimeout)), nil
+			}
+
+			script, cleanupScript, err := pythonScriptPath(root, a.Code, a.File)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			defer cleanupScript()
+
+			cwd := root
+			if strings.TrimSpace(a.Cwd) != "" {
+				cwd, err = safeTaskPath(root, a.Cwd)
+				if err != nil {
+					return actool.Errorf("cwd 无效：" + err.Error()), nil
+				}
+				if err := ensureWithinRoot(root, cwd); err != nil {
+					return actool.Errorf("cwd 无效：" + err.Error()), nil
+				}
+				fi, statErr := os.Stat(cwd)
+				if statErr != nil || !fi.IsDir() {
+					return actool.Errorf("cwd 必须是任务目录内已存在的子目录：" + a.Cwd), nil
+				}
+			}
+
+			interpreter, interpArgs, err := findPythonInterpreter()
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			cmdArgs := append(append([]string{}, interpArgs...), script)
+			cmdArgs = append(cmdArgs, a.Args...)
+
+			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+			defer cancel()
+			cmd := exec.Command(interpreter, cmdArgs...)
+			cmd.Dir = cwd
+			proxy := ""
+			if strings.TrimSpace(a.Pivot) != "" {
+				sess, perr := t.pivotSession(a.Pivot)
+				if perr != nil {
+					return actool.Errorf(perr.Error()), nil
+				}
+				proxy = sess.ExternalProxyURL()
+			}
+			caPath := strings.TrimSpace(t.httpCfg.CACert)
+			if caPath == "" {
+				if cfg := HTTPConfigFor; cfg != nil {
+					caPath = strings.TrimSpace(cfg(ctx).CACert)
+				}
+			}
+			cmd.Env = pythonExecEnv(proxy, caPath, a.Env)
+			cmd.Stdin = strings.NewReader(a.Stdin)
+			combined := &boundedOutput{limit: pythonExecMaxCaptureBytes}
+			cmd.Stdout = combined
+			cmd.Stderr = combined
+
+			if err := cmd.Start(); err != nil {
+				return actool.Errorf(fmt.Sprintf("启动 Python 解释器 %s 失败：%v", interpreter, err)), nil
+			}
+			reclaim := func() {}
+			if cleanup, bindErr := toolguard.BindProcess(cmd.Process.Pid, toolguard.Limits{
+				MaxMemoryBytes: 2 << 30,
+				MaxProcesses:   64,
+			}); bindErr == nil && cleanup != nil {
+				reclaim = cleanup
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			var waitErr error
+			timedOut := false
+			select {
+			case waitErr = <-done:
+			case <-runCtx.Done():
+				timedOut = true
+				reclaim()
+				_ = cmd.Process.Kill()
+				waitErr = <-done
+			}
+			reclaim()
+
+			text := formatPythonExecResult(interpreter, script, timeout, timedOut, waitErr, combined.String(), root)
+			if timedOut {
+				return actool.Errorf(text), nil
+			}
+			if waitErr != nil && !isExitError(waitErr) {
+				return actool.Errorf(text), nil
+			}
+			return actool.Text(text), nil
+		})
+}
+
+func isExitError(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr)
+}
+
+// ensureSharedDirs creates the fixed shared layout used by scripts, executions,
+// downloads and evidence. Missing directories are a setup failure here, not a
+// per-file surprise later.
+func ensureSharedDirs(root string) error {
+	for _, sub := range []string{"scripts", "exec", "downloads", "evidence"} {
+		if err := os.MkdirAll(filepath.Join(root, "shared", sub), 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CleanupSharedExecDir removes temporary regular files under
+// <taskDir>/shared/exec while preserving scripts, downloads, and evidence.
+func CleanupSharedExecDir(taskDir string) {
+	if strings.TrimSpace(taskDir) == "" {
+		return
+	}
+	execDir := filepath.Join(taskDir, "shared", "exec")
+	entries, err := os.ReadDir(execDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		typ := entry.Type()
+		if typ == os.ModeIrregular {
+			if info, infoErr := entry.Info(); infoErr == nil {
+				typ = info.Mode().Type()
+			}
+		}
+		if !typ.IsRegular() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(execDir, entry.Name()))
+	}
+}
+
+// pythonScriptPath resolves the script to run and returns a cleanup function.
+// Inline code gets a per-run file under shared/exec; a named file is resolved
+// against the task root and the shared/ subtree and must not escape either.
+func pythonScriptPath(root, code, file string) (string, func(), error) {
+	if strings.TrimSpace(code) != "" && strings.TrimSpace(file) != "" {
+		return "", func() {}, fmt.Errorf("code 与 file 只能传一个")
+	}
+	if strings.TrimSpace(code) == "" && strings.TrimSpace(file) == "" {
+		return "", func() {}, fmt.Errorf("code 或 file 必填")
+	}
+	if strings.TrimSpace(code) != "" {
+		path := filepath.Join(root, "shared", "exec", fmt.Sprintf("py-%d.py", time.Now().UnixNano()))
+		if err := os.WriteFile(path, []byte(code), 0o600); err != nil {
+			return "", func() {}, fmt.Errorf("写入临时脚本失败：%w", err)
+		}
+		return path, func() { _ = os.Remove(path) }, nil
+	}
+	candidates := []string{
+		filepath.Join(root, file),
+		filepath.Join(root, "shared", file),
+	}
+	var lastErr error
+	for _, candidate := range candidates {
+		resolved, err := safeTaskPath(root, candidate)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
+			if err := ensureWithinRoot(root, resolved); err != nil {
+				lastErr = err
+				continue
+			}
+			return resolved, func() {}, nil
+		}
+	}
+	if lastErr != nil {
+		return "", func() {}, lastErr
+	}
+	return "", func() {}, fmt.Errorf("脚本不存在：%s（可放在任务目录或 shared/ 下）", file)
+}
+
+// safeTaskPath joins rel onto root and rejects anything that resolves outside
+// it: absolute paths, parent traversal and drive-relative forms.
+func safeTaskPath(root, rel string) (string, error) {
+	rel = strings.TrimPrefix(strings.TrimSpace(rel), "artifact:")
+	if rel == "" {
+		return "", fmt.Errorf("路径为空")
+	}
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("只接受任务目录内的相对路径：%s", rel)
+	}
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("路径不能超出任务目录：%s", rel)
+	}
+	full := filepath.Join(root, clean)
+	back, err := filepath.Rel(root, full)
+	if err != nil || back == ".." || strings.HasPrefix(back, ".."+string(filepath.Separator)) || filepath.IsAbs(back) {
+		return "", fmt.Errorf("路径不能超出任务目录：%s", rel)
+	}
+	return full, nil
+}
+
+// ensureWithinRoot resolves symlinks and rejects a target outside root, so a
+// link planted inside the task directory cannot be used to run or enter another
+// directory.
+func ensureWithinRoot(root, target string) error {
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		resolvedRoot = root
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("路径通过符号链接指向任务目录之外：%s", target)
+	}
+	return nil
+}
+
+// findPythonInterpreter probes the platform's usual Python 3 launchers in
+// priority order. The command is executed directly; no shell is involved.
+func findPythonInterpreter() (string, []string, error) {
+	var names []string
+	if runtime.GOOS == "windows" {
+		names = []string{"py", "python", "python3"}
+	} else {
+		names = []string{"python3", "python"}
+	}
+	for _, name := range names {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if name == "py" {
+			return path, []string{"-3"}, nil
+		}
+		return path, nil, nil
+	}
+	return "", nil, fmt.Errorf("未找到 Python 3 解释器：请安装 Python 3 并确保 py、python 或 python3 在 PATH 中可执行")
+}
+
+// pythonExecEnv inherits the run's environment (including proxy and TLS
+// variables) and forces UTF-8 I/O so a Windows console code page cannot corrupt
+// non-ASCII output.
+func pythonExecEnv(proxy, caPath string, extra map[string]string) []string {
+	override := map[string]string{
+		"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+	}
+	if proxy != "" {
+		override["HTTP_PROXY"] = proxy
+		override["HTTPS_PROXY"] = proxy
+		override["ALL_PROXY"] = proxy
+		override["http_proxy"] = proxy
+		override["https_proxy"] = proxy
+		override["all_proxy"] = proxy
+		override["NO_PROXY"] = "localhost,127.0.0.1,::1"
+	}
+	if caPath != "" {
+		override["SSL_CERT_FILE"] = caPath
+		override["REQUESTS_CA_BUNDLE"] = caPath
+	}
+	for k, v := range extra {
+		override[k] = v
+	}
+	env := make([]string, 0, len(os.Environ())+len(override))
+	for _, entry := range os.Environ() {
+		key := entry
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key = entry[:i]
+		}
+		skip := false
+		for name := range override {
+			if strings.EqualFold(key, name) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			env = append(env, entry)
+		}
+	}
+	for name, value := range override {
+		env = append(env, name+"="+value)
+	}
+	return env
+}
+
+// boundedOutput keeps at most limit bytes in memory and silently drops the
+// rest, so a chatty script cannot grow the process heap.
+type boundedOutput struct {
+	buf     bytes.Buffer
+	limit   int
+	dropped bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if remaining := b.limit - b.buf.Len(); remaining > 0 {
+		if len(p) > remaining {
+			b.buf.Write(p[:remaining])
+			b.dropped = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.dropped = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedOutput) String() string {
+	s := b.buf.String()
+	if b.dropped {
+		s += "\n[output truncated at 1 MiB in memory]"
+	}
+	return s
+}
+
+// formatPythonExecResult renders the run and spills oversized output to
+// shared/evidence so read_output can page through it.
+func formatPythonExecResult(interpreter, script string, timeout int, timedOut bool, waitErr error, output, root string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "python_exec: %s %s\n", interpreter, script)
+	switch {
+	case timedOut:
+		fmt.Fprintf(&b, "timed_out: true (limit %d ms, process tree reclaimed)\n", timeout)
+	case waitErr != nil:
+		fmt.Fprintf(&b, "exit: %v\n", waitErr)
+	default:
+		b.WriteString("exit_code: 0\n")
+	}
+	inline := output
+	if runes := []rune(output); len(runes) > pythonExecInlineRunes {
+		inline = string(runes[:pythonExecInlineRunes])
+		name := fmt.Sprintf("py-out-%d.log", time.Now().UnixNano())
+		artifact := filepath.ToSlash(filepath.Join("shared", "evidence", name))
+		full := filepath.Join(root, "shared", "evidence", name)
+		if err := os.WriteFile(full, []byte(output), 0o644); err != nil {
+			inline += fmt.Sprintf("\n[输出超过 %d 字符，完整内容写入失败：%v]", pythonExecInlineRunes, err)
+		} else {
+			inline += fmt.Sprintf("\n[输出超过 %d 字符，完整内容见 artifact:%s，请用 read_output 按行读取]", pythonExecInlineRunes, artifact)
+		}
+	}
+	b.WriteString("output:\n")
+	b.WriteString(inline)
+	return b.String()
+}
+
+// strArr builds an array-of-strings schema field.
+func strArr(desc string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+}
+
+// readOutput pages a file line by line under the task root. It never loads the
+// whole file: one logical line is buffered at a time, and a line longer than
+// 4096 bytes is truncated with a marker while its remainder is consumed.
+func (t *ToolSet) readOutput() actool.CoreTool {
+	return readTool("read_output", "按行读取任务产物或下载文件（python_exec 的完整输出、http_request 的响应体、downloads/ 下的文件等），从第 1 行开始计数。单行超过 4096 字节会截断并标记，不会报错。file 可带 artifact: 前缀；downloads/ 与 http-*.body 的内容会以不可信输出边界包裹。路径限制在本任务目录内，越界和符号链接逃逸都会被拒绝。",
+		obj(map[string]any{
+			"file":   str("相对任务目录的文件路径，可带 artifact: 前缀"),
+			"offset": intp("起始行号，从 1 开始，默认 1"),
+			"lines":  intp("读取行数，默认 100，最大 500"),
+		}, "file"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				File   string `json:"file"`
+				Offset int    `json:"offset"`
+				Lines  int    `json:"lines"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("read_output 参数不是合法 JSON：" + err.Error()), nil
+			}
+			root := t.taskRoot()
+			if root == "" {
+				return actool.Errorf("read_output 需要任务工作目录；当前上下文没有任务目录"), nil
+			}
+			rel := strings.TrimPrefix(strings.TrimSpace(a.File), "artifact:")
+			if rel == "" {
+				return actool.Errorf("file 必填"), nil
+			}
+			offset := a.Offset
+			if offset <= 0 {
+				offset = 1
+			}
+			lines := a.Lines
+			if lines <= 0 {
+				lines = 100
+			}
+			if lines > 500 {
+				lines = 500
+			}
+
+			// os.OpenRoot pins every subsequent open to root: parent components,
+			// absolute paths and symlinks resolving outside all fail at open time.
+			opened, err := os.OpenRoot(root)
+			if err != nil {
+				return actool.Errorf("打开任务目录失败：" + err.Error()), nil
+			}
+			defer opened.Close()
+			cleanSlash := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+			if filepath.IsAbs(rel) || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") {
+				return actool.Errorf("file 必须是任务目录内的相对路径"), nil
+			}
+			f, err := opened.Open(cleanSlash)
+			if err != nil {
+				return actool.Errorf("读取文件失败（路径越界、符号链接逃逸或文件不存在）：" + err.Error()), nil
+			}
+			defer f.Close()
+
+			window, lastLine, err := readOutputWindow(f, offset, lines)
+			if err != nil {
+				return actool.Errorf("读取文件失败：" + err.Error()), nil
+			}
+			body := strings.Join(window, "\n")
+			if isUntrustedArtifactPath(cleanSlash) {
+				body = WrapUntrustedOutput(cleanSlash, body)
+			}
+			if len(window) == 0 {
+				return actool.Text(fmt.Sprintf("file: %s\noffset: %d\nlines: 0（文件在起始行之前结束，共 %d 行）", cleanSlash, offset, lastLine)), nil
+			}
+			return actool.Text(fmt.Sprintf("file: %s\nlines: %d-%d\n\n%s", cleanSlash, offset, offset+len(window)-1, body)), nil
+		})
+}
+
+// isUntrustedArtifactPath marks response bodies and downloaded files, whose
+// content is controlled by the target rather than by the platform.
+func isUntrustedArtifactPath(rel string) bool {
+	slash := filepath.ToSlash(rel)
+	if strings.HasPrefix(slash, "downloads/") || strings.Contains(slash, "/downloads/") {
+		return true
+	}
+	base := filepath.Base(slash)
+	if ok, _ := filepath.Match("http-*.body", base); ok {
+		return true
+	}
+	return false
+}
+
+// readOutputWindow streams logical lines until offset+limit is reached.
+func readOutputWindow(f io.Reader, offset, limit int) ([]string, int, error) {
+	r := bufio.NewReaderSize(f, 64*1024)
+	lineNo := 0
+	out := make([]string, 0, limit)
+	for len(out) < limit {
+		line, truncated, err := readLogicalLine(r)
+		if err == io.EOF && len(line) == 0 {
+			break
+		}
+		if err != nil && err != io.EOF {
+			return nil, lineNo, err
+		}
+		lineNo++
+		if lineNo >= offset {
+			text := string(line)
+			if truncated {
+				text += "...[line truncated]"
+			}
+			out = append(out, text)
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	return out, lineNo, nil
+}
+
+// readLogicalLine reads one line, keeping at most 4096 bytes and consuming the
+// rest of an oversized line up to its newline. Truncation is reported, never an
+// error: minified JS routinely has a single megabyte-long line.
+func readLogicalLine(r *bufio.Reader) ([]byte, bool, error) {
+	const maxLineBytes = 4096
+	var line []byte
+	truncated := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !truncated {
+			if len(line)+len(frag) > maxLineBytes {
+				if remaining := maxLineBytes - len(line); remaining > 0 {
+					line = append(line, frag[:remaining]...)
+				}
+				truncated = true
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		switch {
+		case err == bufio.ErrBufferFull:
+			continue
+		case err == io.EOF:
+			if len(line) == 0 && !truncated {
+				return nil, false, io.EOF
+			}
+			return trimLineEnding(line), truncated, nil
+		case err != nil:
+			return trimLineEnding(line), truncated, err
+		default:
+			return trimLineEnding(line), truncated, nil
+		}
+	}
+}
+
+func trimLineEnding(line []byte) []byte {
+	line = bytes.TrimSuffix(line, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	return trimIncompleteRune(line)
+}
+
+// trimIncompleteRune drops a trailing partial UTF-8 sequence created by the
+// byte-limit cut, so the returned line is valid text.
+func trimIncompleteRune(line []byte) []byte {
+	for len(line) > 0 && !utf8.Valid(line) {
+		line = line[:len(line)-1]
+	}
+	return line
+}

@@ -355,21 +355,29 @@ func ParseEvidenceRef(ref string) (EvidenceRef, error) {
 		return EvidenceRef{}, fmt.Errorf("证据引用 %q 含非法字符", ref)
 	}
 	switch kind {
-	case "traffic":
+	case "traffic", "db":
 		return EvidenceRef{Kind: kind, ID: id}, nil
+	case "listener":
+		name, seqStr, hasSep := strings.Cut(id, ":")
+		seq, err := strconv.ParseInt(strings.TrimSpace(seqStr), 10, 64)
+		if !hasSep || strings.TrimSpace(name) == "" || err != nil || seq <= 0 {
+			return EvidenceRef{}, fmt.Errorf("证据引用 %q 的 listener 部分必须写成 <name>:<seq>", ref)
+		}
+		return EvidenceRef{Kind: kind, ID: strings.TrimSpace(name) + ":" + strconv.FormatInt(seq, 10)}, nil
 	case "artifact":
 		clean, err := ValidateArtifactPath(id)
 		if err != nil {
 			return EvidenceRef{}, err
 		}
 		return EvidenceRef{Kind: kind, ID: clean}, nil
-	case "activity", "node", "finding", "oast":
-		if _, err := strconv.ParseInt(id, 10, 64); err != nil || id == "" {
-			return EvidenceRef{}, fmt.Errorf("证据引用 %q 的 %s 部分必须是数字 id", ref, kind)
+	case "activity", "node", "finding", "oast", "credential":
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || n <= 0 || id == "" {
+			return EvidenceRef{}, fmt.Errorf("证据引用 %q 的 %s 部分必须是正整数 id", ref, kind)
 		}
-		return EvidenceRef{Kind: kind, ID: id}, nil
+		return EvidenceRef{Kind: kind, ID: strconv.FormatInt(n, 10)}, nil
 	default:
-		return EvidenceRef{}, fmt.Errorf("不支持的证据引用类型 %q；可用 traffic、artifact、activity、node、finding、oast", kind)
+		return EvidenceRef{}, fmt.Errorf("不支持的证据引用类型 %q；可用 traffic、artifact、activity、node、finding、oast、listener、db、credential", kind)
 	}
 }
 

@@ -6,9 +6,21 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egress"
 )
+
+var (
+	localEgressOnce sync.Once
+	localEgress     *egress.Guard
+)
+
+func hostEgressGuard() *egress.Guard {
+	localEgressOnce.Do(func() { localEgress = egress.NewGuard() })
+	return localEgress
+}
 
 // AssetInterceptHook supplies this task's asset block/allow rules to the guard.
 // The server wires it to the asset store (global rules ∪ task rules); nil means
@@ -80,12 +92,23 @@ func (g *Guard) assetGateDecision(tool string, input json.RawMessage) (bool, str
 		// after a request has left for a forbidden target.
 		return false, "资产拦截规则读取失败，无法确认目标是否在授权范围内，本次调用已拒绝：" + err.Error()
 	}
-	if len(block) == 0 && !db.HasEnabledAssetRule(allow) {
-		return true, ""
-	}
 	groups, truncated := ExtractTargetGroups(tool, input)
 	if truncated {
 		return false, "本次调用目标超过 " + itoa(maxTargetsPerCall) + " 个，已拒绝以阻止超范围目标混入；请分批在授权范围内执行"
+	}
+	// Even with no asset rules, a direct call must not reach this host's loopback,
+	// link-local, metadata address, or own interface through a numeric disguise.
+	for _, grp := range groups {
+		for _, ip := range grp.IPs {
+			if decision := hostEgressGuard().Check(egress.CheckRequest{
+				Mode: egress.ModeDirect, Host: ip, Port: 80,
+			}); !decision.Allowed {
+				return false, decision.Reason
+			}
+		}
+	}
+	if len(block) == 0 && !db.HasEnabledAssetRule(allow) {
+		return true, ""
 	}
 	for _, grp := range groups {
 		if d := db.EvaluateAssetGate(block, allow, grp.Domains, grp.IPs, grp.URLs); !d.Allowed {
@@ -201,15 +224,10 @@ func ExtractTargetGroups(tool string, input json.RawMessage) (groups []TargetGro
 		if host == "" {
 			return
 		}
-		// net.ParseIP accepts v4 and v6; either way the host is an address, and it
-		// is kept verbatim (the asset rules match on the canonical text, and
-		// net.ParseIP inside EvaluateAssetGate normalizes for CIDR rules).
-		if ip := net.ParseIP(host); ip != nil {
-			if v4 := ip.To4(); v4 != nil {
-				addHost(v4.String())
-			} else {
-				addHost(ip.String())
-			}
+		// NormalizeIP also resolves decimal, octal, hexadecimal, shortened, and
+		// IPv4-mapped forms, so a disguised loopback is still recognized as one.
+		if ip, ok := egress.NormalizeIP(host); ok {
+			addHost(ip.String())
 			return
 		}
 		addHost(strings.ToLower(host))
@@ -279,8 +297,8 @@ func ExtractTargetGroups(tool string, input json.RawMessage) (groups []TargetGro
 		grp := TargetGroup{URLs: []string{raw}}
 		if u, err := url.Parse(raw); err == nil {
 			host := u.Hostname()
-			if net.ParseIP(host) != nil {
-				grp.IPs = []string{host}
+			if ip, ok := egress.NormalizeIP(host); ok {
+				grp.IPs = []string{ip.String()}
 			} else if host != "" {
 				grp.Domains = []string{strings.ToLower(host)}
 			}

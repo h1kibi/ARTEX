@@ -39,7 +39,7 @@ func strongEvidence(refs []string) (strong, weak int) {
 			continue
 		}
 		switch parsed.Kind {
-		case "traffic", "oast", "activity":
+		case "traffic", "oast", "activity", "listener", "db":
 			strong++
 		default:
 			weak++
@@ -52,7 +52,7 @@ func strongEvidence(refs []string) (strong, weak int) {
 // construction (currently only a built-in OAST callback).
 func hasImpactProvingRef(refs []string) bool {
 	for _, ref := range refs {
-		if parsed, err := db.ParseEvidenceRef(ref); err == nil && parsed.Kind == "oast" {
+		if parsed, err := db.ParseEvidenceRef(ref); err == nil && (parsed.Kind == "oast" || parsed.Kind == "listener") {
 			return true
 		}
 	}
@@ -200,7 +200,8 @@ func ExtractEvidenceAnchors(evidence string) []string {
 			continue
 		}
 		// 箭头左侧是命令与请求输入，启动命令前缀的整行同样属于请求；只有不存在
-		// 箭头且不是命令行时，整行才可能是真实回显。
+		// 箭头且不是命令行时，整行才可能是真实回显。存在箭头时，左侧仍可能包含
+		// 反引号、双引号或 JSON 形式的真实回显；行末的 “-> submit ok” 不能掩盖它。
 		arrowSpans := extractArrowResponseSpans(line)
 		isCmd := hasCommandPrefix(strings.ToLower(line))
 		if len(arrowSpans) == 0 && !isCmd {
@@ -217,22 +218,49 @@ func ExtractEvidenceAnchors(evidence string) []string {
 				appendDoubleQuotedAnchorParts(&out, seen, span)
 			}
 		}
+		if len(arrowSpans) > 0 {
+			// 先看箭头左侧：模型常把真实回显写在前面，再用箭头补一句状态。
+			left := line
+			if i := firstArrowIndex(line); i > 0 {
+				left = line[:i]
+			}
+			// A command prefix means the left side is request input; its backtick,
+			// quoted and JSON fragments are inputs too and must not become evidence.
+			if strings.TrimSpace(left) != "" && !hasCommandPrefix(asciiLower(left)) {
+				appendEvidenceAnchor(&out, seen, left, true)
+				for _, span := range extractInlineBacktickSpans(left) {
+					appendEvidenceAnchor(&out, seen, span, false)
+				}
+				appendBalancedJSONAnchors(&out, seen, left)
+				for _, span := range extractInlineDoubleQuotedSpans(left) {
+					appendDoubleQuotedAnchorParts(&out, seen, span)
+				}
+			}
+		}
 		// 命令与回显写在同一行时，箭头右侧才是真实响应。右侧整体保留结构化短串
 		// 放宽，响应正文引导词之后的取值单独提取，避免 "HTTP 200 body:" 前缀让
 		// 正文无法在截断的回显中命中。
 		for _, rhs := range arrowSpans {
-			// 箭头右侧若本身是拒绝响应，说明该行是对照组；同一行的“成功”描述
-			// 不能借真实 401/403/404 对照回显获得佐证。
-			if isHTTPRefusalResponse(rhs) {
-				continue
-			}
-			appendEvidenceAnchor(&out, seen, rhs, true)
-			if body := stripResponseBodyLabel(rhs); body != "" {
-				appendEvidenceAnchor(&out, seen, body, true)
-			}
-			appendBalancedJSONAnchors(&out, seen, rhs)
-			for _, span := range extractInlineDoubleQuotedSpans(rhs) {
-				appendDoubleQuotedAnchorParts(&out, seen, span)
+			// 箭头右侧可能用分号并列多段：一段是 401/403 对照组时只跳过该段，
+			// 不能影响同一行另一段真实的 200 成功回显。
+			for _, clause := range splitEvidenceClauses(rhs) {
+				clause = strings.TrimSpace(clause)
+				// 箭头右侧若本身是拒绝响应，说明该段是对照组；同一行的“成功”描述
+				// 不能借真实 401/403/404 对照回显获得佐证。
+				if clause == "" || isHTTPRefusalResponse(clause) {
+					continue
+				}
+				appendEvidenceAnchor(&out, seen, clause, true)
+				if body := stripResponseBodyLabel(clause); body != "" {
+					appendEvidenceAnchor(&out, seen, body, true)
+				}
+				appendBalancedJSONAnchors(&out, seen, clause)
+				for _, span := range extractInlineBacktickSpans(clause) {
+					appendEvidenceAnchor(&out, seen, span, false)
+				}
+				for _, span := range extractInlineDoubleQuotedSpans(clause) {
+					appendDoubleQuotedAnchorParts(&out, seen, span)
+				}
 			}
 		}
 	}
@@ -340,21 +368,75 @@ func stripResponseBodyLabel(rhs string) string {
 }
 
 // appendDoubleQuotedAnchorParts 处理双引号内的机器回显。整段先参与准入判断；
-// 片段里带有字面量 \n、... 或 … 时，说明模型把多段回显压缩到一处，按这些
-// 分隔符切分后逐段送入，让被省略号连接的真实输出仍能命中。
+// 片段里带有字面量 \n 时，说明模型把多段回显压到一处，按换行切分后逐段送入。
+// 省略号不在此处切分：含省略号的片段需要按顺序在同一段真实输出里匹配。
 func appendDoubleQuotedAnchorParts(out *[]string, seen map[string]bool, span string) {
 	appendEvidenceAnchor(out, seen, span, false)
-	if !strings.Contains(span, `\n`) && !strings.Contains(span, "...") && !strings.Contains(span, "…") {
+	if !strings.Contains(span, `\n`) {
 		return
 	}
-	splitter := strings.NewReplacer(`\n`, "\x00", "...", "\x00", "…", "\x00")
-	for _, part := range strings.Split(splitter.Replace(span), "\x00") {
+	for _, part := range strings.Split(span, `\n`) {
 		appendEvidenceAnchor(out, seen, part, false)
 	}
 }
 
 // evidenceArrowSeparators 是单行里常见的“命令 -> 响应”分隔符。
 var evidenceArrowSeparators = []string{" -> ", " => ", " → "}
+
+// firstArrowIndex returns the byte index of the earliest arrow separator, or -1.
+func firstArrowIndex(line string) int {
+	best := -1
+	for _, sep := range evidenceArrowSeparators {
+		if i := strings.Index(line, sep); i >= 0 && (best < 0 || i < best) {
+			best = i
+		}
+	}
+	return best
+}
+
+// splitEvidenceClauses splits an arrow response on top-level semicolons. A
+// semicolon inside a quoted string or a JSON object/array stays part of its
+// clause, so a JSON echo is not cut in half.
+func splitEvidenceClauses(s string) []string {
+	var out []string
+	depth := 0
+	inString := false
+	escaped := false
+	start := 0
+	for i, r := range s {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				continue
+			}
+			if r == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch r {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ';', '；':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + len(string(r))
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
 
 // extractArrowResponseSpans 返回一行中每个箭头标记右侧的文本，因此
 // “curl ... -> HTTP 200 body: k=v -> trailing”会同时得到两段右侧内容。
@@ -679,6 +761,12 @@ func MatchEvidenceInOutputs(vulnClass, summary, evidence string, outputs []strin
 				found = true
 				break
 			}
+			// 省略号不是通配符：只有至少两个有效分段在同一条真实输出里按先后
+			// 顺序出现，才承认这条被压缩的证据行。
+			if matchEllipsisAnchor(anchor, out) {
+				found = true
+				break
+			}
 		}
 		if !found {
 			continue
@@ -713,6 +801,50 @@ func MatchEvidenceInOutputs(vulnClass, summary, evidence string, outputs []strin
 		return true, best
 	}
 	return false, ""
+}
+
+// matchEllipsisAnchor matches an anchor whose text was compressed with "..."
+// or "…". It requires at least two valid segments in the same output, in the
+// same order, at increasing positions. A single segment, or segments spread
+// across different tool outputs, never counts.
+func matchEllipsisAnchor(anchor, out string) bool {
+	if !strings.Contains(anchor, "...") && !strings.Contains(anchor, "…") {
+		return false
+	}
+	splitter := strings.NewReplacer("...", "\x00", "…", "\x00")
+	var valid []string
+	for _, seg := range strings.Split(splitter.Replace(anchor), "\x00") {
+		if qualifiesEllipsisSegment(seg) {
+			valid = append(valid, strings.TrimSpace(seg))
+		}
+	}
+	if len(valid) < 2 {
+		return false
+	}
+	pos := 0
+	for _, seg := range valid {
+		idx := strings.Index(out[pos:], seg)
+		if idx < 0 {
+			return false
+		}
+		pos += idx + len(seg)
+	}
+	return true
+}
+
+// qualifiesEllipsisSegment applies the evidence admission bar to one piece of a
+// compressed anchor without the full-length rule, which the omission marker
+// itself would defeat.
+func qualifiesEllipsisSegment(seg string) bool {
+	seg = strings.TrimSpace(seg)
+	if utf8.RuneCountInString(seg) < 4 {
+		return false
+	}
+	lowered := asciiLower(seg)
+	return !hasCommandPrefix(lowered) &&
+		!hasGenericHTTPHeader(lowered) &&
+		!isBareURL(seg) && !isBarePath(seg) &&
+		hasASCIIData(seg)
 }
 
 // hiddenHTMLTextTags are the elements whose text is not visible page content:

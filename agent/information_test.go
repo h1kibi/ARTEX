@@ -1247,3 +1247,69 @@ func TestWorkerOutputAndTraceExposePausedAndTerminalReason(t *testing.T) {
 		}
 	}
 }
+
+// 来源活动全是错误/超时/平台拦截时，带 source_activity_ids 的事实不能证明目标。
+func TestValidateProofAnchorRejectsFailedSourceActivities(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("proof source check", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "worker")
+
+	badID, err := store.AppendActivity(db.Activity{
+		NodeID: nil, Kind: "tool_result", Tool: "http_request",
+		IsError: true, Summary: "请求失败: context deadline exceeded",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact := &db.Node{ID: 9001, Kind: db.KindFact, State: "confirmed",
+		Payload: []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"服务可未授权访问","source_activity_ids":[%d]}`, badID))}
+	if err := ts.validateProofAnchor(fact); err == nil {
+		t.Fatal("failed source activity was accepted as proof")
+	} else if !strings.Contains(err.Error(), "来源活动") {
+		t.Fatalf("error does not explain the source activity problem: %v", err)
+	}
+
+	okID, err := store.AppendActivity(db.Activity{
+		NodeID: nil, Kind: "tool_result", Tool: "http_request",
+		IsError: false, Summary: "HTTP 200，返回管理后台页面",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"服务可未授权访问","source_activity_ids":[%d]}`, okID))
+	if err := ts.validateProofAnchor(fact); err != nil {
+		t.Fatalf("successful source activity rejected: %v", err)
+	}
+
+	// evidence_refs 独立支撑时，来源活动不再参与这条判断。
+	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"已绑定流量","evidence_refs":["traffic:7"],"source_activity_ids":[%d]}`, badID))
+	if err := ts.validateProofAnchor(fact); err != nil {
+		t.Fatalf("independent evidence_refs rejected: %v", err)
+	}
+}
+
+func TestRevalidateProofEvidenceInTxWithSources(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("proof revalidate", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+
+	badID, err := store.AppendActivity(db.Activity{Kind: "tool_result", IsError: true, Summary: "工具报错"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"结论","source_activity_ids":[%d]}`, badID))
+	if err := RevalidateProofEvidenceInTxWithSources(db.KindFact, "confirmed", payload, false, store.ActivitiesByIDs); err == nil {
+		t.Fatal("transaction revalidation accepted a failed source activity")
+	}
+}

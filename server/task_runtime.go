@@ -1,0 +1,745 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/agent"
+	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/pivot"
+	"github.com/Autumn-27/artex/traffic"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+const pausedByProxyCode = "paused_by_proxy"
+
+var hostNameOnce = sync.OnceValues(os.Hostname)
+
+func cachedHostName() string {
+	h, _ := hostNameOnce()
+	return h
+}
+
+func (m *Manager) httpExfilRecorder(taskID int64) func(feature, targetURL string) {
+	if m == nil || taskID <= 0 {
+		return nil
+	}
+	return func(feature, targetURL string) {
+		if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
+			t.Guard.RecordAudit("http_request", "warn", "出站请求包含本机特征 "+feature, targetURL)
+		}
+	}
+}
+
+var pgPortKVRe = regexp.MustCompile(`(?i)\bport\s*=\s*(\d{1,5})\b`)
+
+func parsePGPort(dsn string) int {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return 5432
+	}
+	if u, err := url.Parse(dsn); err == nil && u.Port() != "" {
+		if n, perr := strconv.Atoi(u.Port()); perr == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	if m := pgPortKVRe.FindStringSubmatch(dsn); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	return 5432
+}
+
+func parseListenPort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		if strings.HasPrefix(addr, ":") {
+			portStr = strings.TrimPrefix(addr, ":")
+		} else {
+			return 0
+		}
+	}
+	n, err := strconv.Atoi(portStr)
+	if err != nil || n <= 0 || n > 65535 {
+		return 0
+	}
+	return n
+}
+
+func parseProxyAuthTag(h http.Header) (taskID int64, pivotIndex int) {
+	if h == nil {
+		return 0, 0
+	}
+	raw := strings.TrimSpace(h.Get("Proxy-Authorization"))
+	if raw == "" {
+		return 0, 0
+	}
+	scheme, cred, ok := strings.Cut(raw, " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return 0, 0
+	}
+	dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cred))
+	if err != nil {
+		return 0, 0
+	}
+	user, pass, ok := strings.Cut(string(dec), ":")
+	if !ok || !strings.EqualFold(user, "artex") {
+		return 0, 0
+	}
+	for _, part := range strings.Split(strings.TrimSpace(pass), "_") {
+		if len(part) < 2 {
+			continue
+		}
+		n, err := strconv.ParseInt(part[1:], 10, 64)
+		if err != nil || n < 0 {
+			return 0, 0
+		}
+		switch part[0] {
+		case 't', 'T':
+			taskID = n
+		case 'p', 'P':
+			pivotIndex = int(n)
+		}
+	}
+	return taskID, pivotIndex
+}
+
+func (m *Manager) rememberTaskSecret(taskID, credID int64, secret string) {
+	if m == nil || taskID <= 0 || credID <= 0 {
+		return
+	}
+	trimmed := strings.TrimSpace(secret)
+	if len(trimmed) < 4 {
+		return
+	}
+	m.secretMu.Lock()
+	if m.knownSecrets == nil {
+		m.knownSecrets = make(map[int64]map[int64]string)
+	}
+	if m.knownSecrets[taskID] == nil {
+		m.knownSecrets[taskID] = make(map[int64]string)
+	}
+	m.knownSecrets[taskID][credID] = trimmed
+	m.secretMu.Unlock()
+}
+
+func (m *Manager) forgetTaskSecret(taskID, credID int64) {
+	if m == nil || taskID <= 0 || credID <= 0 {
+		return
+	}
+	m.secretMu.Lock()
+	if byCred := m.knownSecrets[taskID]; byCred != nil {
+		delete(byCred, credID)
+	}
+	m.secretMu.Unlock()
+}
+
+func (m *Manager) forgetTaskSecrets(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	m.secretMu.Lock()
+	delete(m.knownSecrets, taskID)
+	delete(m.secretsLoaded, taskID)
+	m.secretMu.Unlock()
+}
+
+func (m *Manager) ensureTaskSecretsLoaded(taskID int64) {
+	if m == nil || m.pg == nil || m.vault == nil || taskID <= 0 {
+		return
+	}
+	m.secretMu.RLock()
+	loaded := m.secretsLoaded[taskID]
+	m.secretMu.RUnlock()
+	if loaded {
+		return
+	}
+	items, err := m.pg.ListTaskCredentials(taskID)
+	if err != nil {
+		return
+	}
+	found := make(map[int64]string, len(items))
+	for _, item := range items {
+		full, gerr := m.pg.GetTaskCredential(taskID, item.ID)
+		if gerr != nil || full == nil || len(full.SecretCipher) == 0 {
+			continue
+		}
+		plain, derr := m.vault.Decrypt(taskID, full.SecretCipher)
+		if derr != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(plain))
+		if len(s) >= 4 {
+			found[item.ID] = s
+		}
+	}
+	m.secretMu.Lock()
+	if m.knownSecrets == nil {
+		m.knownSecrets = make(map[int64]map[int64]string)
+	}
+	if m.secretsLoaded == nil {
+		m.secretsLoaded = make(map[int64]bool)
+	}
+	if m.knownSecrets[taskID] == nil {
+		m.knownSecrets[taskID] = make(map[int64]string, len(found))
+	}
+	for id, val := range found {
+		m.knownSecrets[taskID][id] = val
+	}
+	m.secretsLoaded[taskID] = true
+	m.secretMu.Unlock()
+}
+
+func (m *Manager) redactKnownSecrets(text string) string {
+	if m == nil || text == "" {
+		return text
+	}
+	type pair struct {
+		credID int64
+		secret string
+	}
+	m.secretMu.RLock()
+	var pairs []pair
+	for _, byCred := range m.knownSecrets {
+		for cid, sec := range byCred {
+			if sec != "" {
+				pairs = append(pairs, pair{credID: cid, secret: sec})
+			}
+		}
+	}
+	m.secretMu.RUnlock()
+	if len(pairs) == 0 {
+		return text
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if len(pairs[i].secret) != len(pairs[j].secret) {
+			return len(pairs[i].secret) > len(pairs[j].secret)
+		}
+		return pairs[i].credID < pairs[j].credID
+	})
+	out := text
+	for _, p := range pairs {
+		if strings.Contains(out, p.secret) {
+			out = strings.ReplaceAll(out, p.secret, fmt.Sprintf("credential:%d", p.credID))
+		}
+	}
+	return out
+}
+
+func (m *Manager) rawTrafficRecorder() agent.RawTrafficRecorder {
+	if m == nil || m.traffic == nil {
+		return nil
+	}
+	return m.traffic
+}
+
+func (m *Manager) httpResponseRecorder(_ int64) func(u *url.URL, status int, hdr http.Header, body []byte) {
+	return nil
+}
+
+func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
+	autoPivotScope := true
+	pivotCloudMeta := false
+	if t != nil {
+		snap := t.lifecycleSnapshot()
+		autoPivotScope = snap.AutoPivotScope
+		pivotCloudMeta = snap.PivotCloudMetadata
+	}
+	var blockRules, allowRules []pgdb.AssetInterceptRule
+	if m != nil && taskID > 0 {
+		blockRules, allowRules, _ = m.taskAssetRules(taskID)
+	}
+	var footholdCIDRs []*net.IPNet
+	if m != nil && m.pg != nil && taskID > 0 {
+		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
+	}
+	creds := m.credService()
+	return pivot.Config{
+		TaskID:             taskID,
+		Guard:              m.egressGuard,
+		BlockRules:         blockRules,
+		AllowRules:         allowRules,
+		AutoPivotScope:     autoPivotScope,
+		PivotCloudMetadata: pivotCloudMeta,
+		FootholdCIDRs:      footholdCIDRs,
+		HostKeys:           m.pivotHostKeys,
+		CredentialLoader: func(_ context.Context, credID int64) (pivot.Auth, error) {
+			if creds == nil {
+				return pivot.Auth{}, errors.New("凭据服务未初始化")
+			}
+			allowed, reason, err := creds.CheckBreaker(taskID, credID, time.Now())
+			if err != nil {
+				return pivot.Auth{}, err
+			}
+			if !allowed {
+				return pivot.Auth{}, errors.New(reason)
+			}
+			secret, meta, err := creds.Decrypt(taskID, credID)
+			if err != nil {
+				return pivot.Auth{}, err
+			}
+			if meta != nil && meta.Kind == "ssh_key" {
+				return pivot.Auth{PrivateKey: []byte(secret)}, nil
+			}
+			return pivot.Auth{Password: secret}, nil
+		},
+		OnDegraded: func(sess pivot.Session) {
+			m.notifyPivotDegraded(taskID, sess)
+		},
+	}
+}
+
+func (m *Manager) notifyPivotDegraded(taskID int64, sess pivot.Session) {
+	if m == nil {
+		return
+	}
+	if m.pg != nil && taskID > 0 && sess.Name != "" {
+		_ = m.pg.UpdateTaskFootholdState(taskID, sess.Name, "degraded", "连续传输故障达到阈值")
+	}
+	m.degradedMu.RLock()
+	fn := m.onPivotDegraded
+	m.degradedMu.RUnlock()
+	if fn != nil {
+		fn(taskID, sess)
+	}
+}
+
+func (m *Manager) refreshTaskPivotPolicy(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	t, ok := m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return
+	}
+	pm := t.PeekPivotManager()
+	if pm == nil {
+		return
+	}
+	snap := t.lifecycleSnapshot()
+	blockRules, allowRules, _ := m.taskAssetRules(taskID)
+	var footholdCIDRs []*net.IPNet
+	if m.pg != nil {
+		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
+	}
+	pm.UpdatePolicy(blockRules, allowRules, snap.AutoPivotScope, snap.PivotCloudMetadata, footholdCIDRs)
+}
+
+func (m *Manager) attachTaskRuntime(t *Task) {
+	if m == nil || t == nil {
+		return
+	}
+	t.dataDir = m.dir
+	m.wireTaskAssetRules(t)
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	t.pivotCfgFn = func() pivot.Config {
+		return m.buildPivotConfig(t, taskID)
+	}
+}
+
+func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRuntimeServices {
+	if m == nil {
+		return agent.TaskRuntimeServices{}
+	}
+	if taskID > 0 {
+		m.ensureTaskSecretsLoaded(taskID)
+	}
+	svc := agent.TaskRuntimeServices{
+		Credentials: m.credService(),
+		Footholds:   m.footholdStore(),
+		Egress:      m.egressGuard,
+		AuthLimiter: m.authLimiter,
+		RawTraffic:  m.rawTrafficRecorder(),
+		Listeners:   m.listeners,
+		OnHTTPExfil: m.httpExfilRecorder(taskID),
+	}
+	if taskID <= 0 {
+		return svc
+	}
+	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
+		m.refreshTaskPivotPolicy(taskID)
+		svc.Pivots = t.PivotManager()
+		if t.TimeoutSeconds > 0 {
+			total := float64(t.TimeoutSeconds)
+			svc.BudgetProgress = func(context.Context) (float64, float64) {
+				snap := t.lifecycleSnapshot()
+				if snap.FirstRunAt <= 0 {
+					return 0, total
+				}
+				spent := float64(time.Now().Unix() - snap.FirstRunAt)
+				if spent < 0 {
+					spent = 0
+				}
+				return spent, total
+			}
+		}
+	}
+	return svc
+}
+
+func (m *Manager) resolvePivotUpstream(taskID, _ int64, pivotIndex int) (*url.URL, error) {
+	if m == nil || taskID <= 0 || pivotIndex <= 0 {
+		return nil, fmt.Errorf("无效跳板请求 task=%d pivot=%d", taskID, pivotIndex)
+	}
+	t, ok := m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return nil, fmt.Errorf("任务 %d 不存在", taskID)
+	}
+	pm := t.PeekPivotManager()
+	if pm == nil {
+		return nil, fmt.Errorf("任务 %d 未启用跳板管理器", taskID)
+	}
+	for _, snap := range pm.List() {
+		if snap.Index != pivotIndex {
+			continue
+		}
+		if !snap.Healthy {
+			return nil, fmt.Errorf("跳板 %s 当前不健康", snap.Name)
+		}
+		live, exists := pm.Get(snap.Name)
+		if !exists || live == nil {
+			return nil, fmt.Errorf("跳板 %s 已关闭", snap.Name)
+		}
+		return url.Parse(live.InternalProxyURL())
+	}
+	return nil, fmt.Errorf("任务 %d 的跳板 #%d 不存在", taskID, pivotIndex)
+}
+
+func (m *Manager) activePivotIndexForIntent(t *Task, intentID int64) int {
+	if t == nil || intentID <= 0 || t.Store == nil {
+		return 0
+	}
+	pm := t.PeekPivotManager()
+	if pm == nil {
+		return 0
+	}
+	node, err := t.Store.GetNode(intentID)
+	if err != nil || node == nil || len(node.Payload) == 0 {
+		return 0
+	}
+	var p struct {
+		Pivot     string `json:"pivot"`
+		PivotName string `json:"pivot_name"`
+	}
+	if json.Unmarshal(node.Payload, &p) != nil {
+		return 0
+	}
+	name := strings.TrimSpace(p.Pivot)
+	if name == "" {
+		name = strings.TrimSpace(p.PivotName)
+	}
+	if name == "" {
+		return 0
+	}
+	for _, sess := range pm.List() {
+		if sess.Name == name && sess.Healthy {
+			return sess.Index
+		}
+	}
+	return 0
+}
+
+type scopedTrafficTool struct {
+	actool.CoreTool
+	tr *traffic.Traffic
+}
+
+func (s *scopedTrafficTool) AcceptsRawInput() bool {
+	if r, ok := s.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
+func (s *scopedTrafficTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	ri := agent.RunInfoFrom(ctx)
+	if ri.TaskID > 0 {
+		switch s.Name() {
+		case "traffic_search":
+			var a struct {
+				TaskID int64 `json:"task_id"`
+			}
+			if json.Unmarshal(in, &a) == nil && a.TaskID != 0 && a.TaskID != ri.TaskID {
+				return actool.Errorf("traffic_search 不能跨任务读取其他任务的流量"), nil
+			}
+		case "traffic_get":
+			if s.tr != nil && s.tr.DB() != nil {
+				var a struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal(in, &a) == nil && strings.TrimSpace(a.ID) != "" {
+					var ownerTaskID int64
+					err := s.tr.DB().QueryRow(`SELECT COALESCE(task_id, 0) FROM exchanges WHERE id=?`, strings.TrimSpace(a.ID)).Scan(&ownerTaskID)
+					if err == nil && ownerTaskID > 0 && ownerTaskID != ri.TaskID {
+						return actool.Errorf("流量记录属于其他任务，当前任务无权读取"), nil
+					}
+				}
+			}
+		}
+	}
+	return s.CoreTool.Call(ctx, in, tc)
+}
+
+func wrapHostTrafficTools(tr *traffic.Traffic, tools []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
+		if t.Name() == "traffic_search" || t.Name() == "traffic_get" {
+			out = append(out, &scopedTrafficTool{CoreTool: t, tr: tr})
+		} else {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+type untrustedToolWrapper struct {
+	actool.CoreTool
+}
+
+func (u *untrustedToolWrapper) AcceptsRawInput() bool {
+	if r, ok := u.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
+func (u *untrustedToolWrapper) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	res, err := u.CoreTool.Call(ctx, in, tc)
+	if err != nil || res.IsError {
+		return res, err
+	}
+	name := u.Name()
+	if name == "get_finding_traffic" {
+		raw := strings.TrimSpace(res.Flatten())
+		var m map[string]any
+		if json.Unmarshal([]byte(raw), &m) == nil {
+			changed := false
+			if head, ok := m["head"].(string); ok && head != "" && !strings.HasPrefix(head, "<UNTRUSTED_TOOL_OUTPUT") {
+				m["head"] = agent.WrapUntrustedOutput("get_finding_traffic:head", head)
+				changed = true
+			}
+			if bodyMap, ok := m["body"].(map[string]any); ok {
+				binary, _ := bodyMap["binary"].(bool)
+				if content, ok := bodyMap["content"].(string); ok && content != "" && !binary && !strings.HasPrefix(content, "<UNTRUSTED_TOOL_OUTPUT") {
+					bodyMap["content"] = agent.WrapUntrustedOutput("get_finding_traffic:body", content)
+					changed = true
+				}
+			}
+			if changed {
+				if enc, merr := json.Marshal(m); merr == nil {
+					out := actool.Text(string(enc))
+					out.Extra = res.Extra
+					return out, nil
+				}
+			}
+		}
+		return res, nil
+	}
+	text := res.Flatten()
+	if text == "" || strings.HasPrefix(text, "<UNTRUSTED_TOOL_OUTPUT") {
+		return res, nil
+	}
+	framed := actool.Text(agent.WrapUntrustedOutput(name, text))
+	framed.Extra = res.Extra
+	return framed, nil
+}
+
+func isUntrustedOutputTool(name string) bool {
+	switch name {
+	case "traffic_get", "traffic_blob", "oast_poll", "WebFetch", "get_finding_traffic":
+		return true
+	}
+	return strings.HasPrefix(name, "mcp__")
+}
+
+func wrapUntrustedHostTool(t actool.CoreTool) actool.CoreTool {
+	if t == nil || !isUntrustedOutputTool(t.Name()) {
+		return t
+	}
+	if _, already := t.(*untrustedToolWrapper); already {
+		return t
+	}
+	return &untrustedToolWrapper{CoreTool: t}
+}
+
+func wrapUntrustedHostTools(tools []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, len(tools))
+	for i, t := range tools {
+		out[i] = wrapUntrustedHostTool(t)
+	}
+	return out
+}
+
+func parseTriageEvidenceRef(raw string) (kind, id string, ok bool) {
+	parsed, err := pgdb.ParseEvidenceRef(raw)
+	if err != nil {
+		return "", "", false
+	}
+	return parsed.Kind, parsed.ID, true
+}
+
+func (m *Manager) listenerReferenceResolvable(taskID, explorationID int64, id string) (bool, string) {
+	if m == nil || strings.TrimSpace(id) == "" {
+		return false, ""
+	}
+	name, seqStr, hasSep := strings.Cut(strings.TrimSpace(id), ":")
+	seq, err := strconv.Atoi(strings.TrimSpace(seqStr))
+	if !hasSep || strings.TrimSpace(name) == "" || err != nil || seq <= 0 {
+		return false, ""
+	}
+	ref := fmt.Sprintf("listener:%s:%d", strings.TrimSpace(name), seq)
+	if m.listeners != nil && taskID > 0 {
+		if info, lerr := m.listeners.Sessions(taskID, strings.TrimSpace(name), 64); lerr == nil {
+			for _, sess := range info.Sessions {
+				if sess.Seq == seq || sess.Ref == ref {
+					return true, sess.Preview
+				}
+			}
+		}
+	}
+	if m.pg != nil && explorationID > 0 {
+		rows, qerr := m.pg.Query(`SELECT COALESCE(summary,''), COALESCE(detail,'')
+FROM activity
+WHERE exploration_id=$1 AND kind='tool_result' AND is_error=false
+  AND tool IN ('listener_sessions','listener_stop')
+  AND (detail LIKE '%' || $2 || '%' OR summary LIKE '%' || $2 || '%')
+ORDER BY id DESC LIMIT 5`, explorationID, ref)
+		if qerr == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var sum, det string
+				if rows.Scan(&sum, &det) == nil {
+					if det != "" {
+						return true, det
+					}
+					return true, sum
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
+func (m *Manager) dbReferenceOutputs(explorationID int64, dbID string) []string {
+	if m == nil || m.pg == nil || explorationID <= 0 || strings.TrimSpace(dbID) == "" {
+		return nil
+	}
+	ref := "db:" + strings.TrimSpace(dbID)
+	rows, err := m.pg.Query(`SELECT COALESCE(summary,''), COALESCE(detail,'')
+FROM activity
+WHERE exploration_id=$1 AND kind='tool_result' AND is_error=false
+  AND tool='db_inspect'
+  AND (detail LIKE '%' || $2 || '%' OR summary LIKE '%' || $2 || '%')
+ORDER BY id DESC LIMIT 20`, explorationID, ref)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var sum, det string
+		if rows.Scan(&sum, &det) != nil {
+			continue
+		}
+		if det != "" {
+			out = append(out, det)
+		} else if sum != "" {
+			out = append(out, sum)
+		}
+	}
+	return out
+}
+
+func newPausedByProxyCause(pivotName string) error {
+	return agent.Causef(pausedByProxyCode, "跳板通道连续故障，暂停意图",
+		"跳板 %s 连续传输故障达到阈值，暂停绑定该跳板的意图并保留检查点", pivotName)
+}
+
+func isPausedByProxyCause(err error) bool {
+	var ac *agent.AbortCause
+	return errors.As(err, &ac) && ac.Code == pausedByProxyCode
+}
+
+func pauseIntentByProxy(store *pgdb.ExplorationStore, intentID int64) error {
+	if store == nil {
+		return errors.New("exploration store unavailable")
+	}
+	changed, err := store.PauseIntentByProxy(intentID)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: intent %d is no longer running", pgdb.ErrIntentStateConflict, intentID)
+	}
+	return nil
+}
+
+func (e *Engine) handlePivotDegraded(taskID int64, sess pivot.Session) {
+	if e == nil || e.m == nil || taskID <= 0 || strings.TrimSpace(sess.Name) == "" {
+		return
+	}
+	taskStr := strconv.FormatInt(taskID, 10)
+	t, ok := e.m.Task(taskStr)
+	if !ok || t == nil || t.Store == nil {
+		return
+	}
+	type candidate struct {
+		intentID int64
+		cancel   context.CancelCauseFunc
+	}
+	e.workMu.Lock()
+	var running []candidate
+	for iid, run := range e.work {
+		if run != nil && run.taskID == taskStr && run.action == "" && !run.settling {
+			running = append(running, candidate{intentID: iid, cancel: run.cancel})
+		}
+	}
+	e.workMu.Unlock()
+
+	cause := newPausedByProxyCause(sess.Name)
+	for _, item := range running {
+		if e.intentUsesPivot(t, item.intentID, sess.Name) {
+			item.cancel(cause)
+		}
+	}
+}
+
+func (e *Engine) intentUsesPivot(t *Task, intentID int64, pivotName string) bool {
+	if t == nil || t.Store == nil || intentID <= 0 || pivotName == "" {
+		return false
+	}
+	if node, err := t.Store.GetNode(intentID); err == nil && node != nil {
+		if strings.Contains(string(node.Payload), pivotName) {
+			return true
+		}
+	}
+	if e.m != nil && e.m.pg != nil {
+		var hit int
+		err := e.m.pg.QueryRow(`SELECT 1 FROM activity
+WHERE exploration_id=$1 AND node_id=$2 AND kind='tool_use'
+  AND (summary LIKE '%' || $3 || '%' OR detail LIKE '%' || $3 || '%')
+LIMIT 1`, t.ExpID, intentID, pivotName).Scan(&hit)
+		if err == nil && hit == 1 {
+			return true
+		}
+	}
+	return false
+}

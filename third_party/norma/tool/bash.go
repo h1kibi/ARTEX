@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -200,19 +201,29 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	}
 	cmd, viaWSL := shellProcess(cctx, command, workDir, env)
 	var buf bytes.Buffer
+	var f *wslNoiseFilter
 	if viaWSL {
 		// wsl.exe prints its own NAT/proxy diagnostics to stderr in UTF-16; the
 		// filter drops those so a successful command does not come back wrapped
 		// in mojibake.
-		f := newWSLNoiseFilter(&buf)
+		f = newWSLNoiseFilter(&buf)
 		cmd.Stdout, cmd.Stderr = f, f
-		err := cmd.Run()
-		_ = f.Close()
-		return finishSyncBash(tc, &buf, err, cctx, timeout)
+	} else {
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
 	}
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		if binder := ProcessBinder; binder != nil && cmd.Process != nil {
+			if cleanup, _ := binder(cmd.Process.Pid); cleanup != nil {
+				defer sync.OnceFunc(cleanup)()
+			}
+		}
+		err = cmd.Wait()
+	}
+	if f != nil {
+		_ = f.Close()
+	}
 	return finishSyncBash(tc, &buf, err, cctx, timeout)
 }
 

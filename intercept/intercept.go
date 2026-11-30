@@ -142,7 +142,7 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 // rule system when no intercept_enabled_tools setting has been saved.
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "http_request", "web_search",
-	"shell_open", "shell_send",
+	"shell_open", "shell_send", "python_exec",
 	"Write", "Edit", "MultiEdit",
 	"ExecuteExtraTool",
 }
@@ -507,6 +507,15 @@ func judgeActionLabel(action string) string {
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	if blocked, reason := CheckUntrustedDownloadExec(toolName, input); blocked {
+		return Decision{
+			Action:         "ask",
+			Message:        reason,
+			TimeoutEnabled: true,
+			TimeoutSeconds: 300,
+			TimeoutAction:  "deny",
+		}, true
+	}
 	rules, err := i.rules()
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
@@ -532,13 +541,54 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	return Decision{}, false
 }
 
+var fileTextTools = map[string]bool{
+	"Write": true, "Edit": true, "MultiEdit": true, "Read": true,
+}
+
+func scopeContains(scope []string, toolName string) bool {
+	for _, name := range scope {
+		if name == toolName {
+			return true
+		}
+	}
+	return false
+}
+
+// builtinShellCommandRule reports whether a built-in rule describes shell
+// commands. Such a pattern must only see command text, never a file body.
+func builtinShellCommandRule(name string) bool {
+	if !strings.HasPrefix(name, "[内置]") {
+		return false
+	}
+	for _, marker := range []string{"命令", "删除系统", "磁盘", "Fork", "关机", "进程", "外泄", "rm -rf", "dd"} {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	if len(r.ToolScope) > 0 && !scopeContains(r.ToolScope, toolName) {
+		return false
+	}
 	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
+		if fileTextTools[toolName] && builtinShellCommandRule(r.Name) && !scopeContains(r.ToolScope, toolName) {
+			return false
+		}
 		subject = toolName
 	case "tool_input":
+		if fileTextTools[toolName] && builtinShellCommandRule(r.Name) && !scopeContains(r.ToolScope, toolName) {
+			return false
+		}
 		subject = string(input)
+		if toolName == "shell_open" || toolName == "shell_send" || toolName == "Bash" {
+			if commands, parsed := ExtractShellCommandSurface(shellDialect(), shellScriptFromInput(input)); parsed && len(commands) > 0 {
+				subject = strings.Join(commands, "\n")
+			}
+		}
 	default:
 		return false
 	}

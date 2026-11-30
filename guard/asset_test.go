@@ -257,6 +257,23 @@ func TestAssetGatePerTargetNotUnion(t *testing.T) {
 	}
 }
 
+func TestAssetGateBlocksDisguisedLoopback(t *testing.T) {
+	g := New()
+	g.SetAssetIntercept(func() (block, allow []db.AssetInterceptRule, err error) {
+		return nil, []db.AssetInterceptRule{{Kind: "fuzzy_domain", Pattern: "example.com", Enabled: true, Action: "allow"}}, nil
+	})
+	for _, input := range []string{
+		`{"command":"curl http://2130706433/"}`,
+		`{"command":"curl http://0177.0.0.1/"}`,
+		`{"command":"curl http://0x7f000001/"}`,
+		`{"command":"curl http://[::ffff:127.0.0.1]/"}`,
+	} {
+		if !blockedBy(g, input) {
+			t.Errorf("disguised loopback was allowed: %s", input)
+		}
+	}
+}
+
 func blockedBy(g *Guard, input string) bool {
 	b, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", json.RawMessage(input))
 	return b

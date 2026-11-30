@@ -2,15 +2,19 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -18,11 +22,40 @@ import (
 
 var discoveredServiceTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
+var (
+	metaGeneratorRe         = regexp.MustCompile(`(?is)<meta[^>]+name\s*=\s*["']generator["'][^>]*content\s*=\s*["']([^"']+)["']`)
+	metaGeneratorReversedRe = regexp.MustCompile(`(?is)<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']generator["']`)
+	scriptSrcRe             = regexp.MustCompile(`(?is)<script[^>]+src\s*=\s*["']([^"']+)["']`)
+)
+
+// cookieTechnology maps a session cookie to the framework that issues it. The
+// cookie name is a more stable fingerprint than the page title.
+var cookieTechnology = map[string]string{
+	"rememberme":        "Shiro",
+	"jsessionid":        "Java",
+	"phpsessid":         "PHP",
+	"asp.net_sessionid": "ASP.NET",
+	"laravel_session":   "Laravel",
+	"ci_session":        "CodeIgniter",
+}
+
+// scriptTechnology maps a script filename fragment to the frontend component.
+var scriptTechnology = []struct {
+	fragment string
+	name     string
+}{
+	{"react", "React"}, {"vue", "Vue"}, {"angular", "Angular"},
+	{"jquery", "jQuery"}, {"bootstrap", "Bootstrap"}, {"next", "Next.js"},
+	{"nuxt", "Nuxt"}, {"svelte", "Svelte"}, {"echarts", "ECharts"},
+	{"element-ui", "Element UI"}, {"element-plus", "Element Plus"},
+	{"layui", "Layui"},
+}
+
 // recordDiscoveredHTTPService registers the origin (scheme://host[:port]) of a real
 // http_request response into the asset graph. Scope is enforced fail-closed: if the
 // intercept rules cannot be read, nothing is written. Deduplication is per run;
 // cross-run idempotency comes from UpsertHTTPService's ON CONFLICT (url).
-func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, _ http.Header, body []byte) {
+func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, headers http.Header, body []byte) {
 	if t == nil || t.as == nil || t.taskID <= 0 || u == nil {
 		return
 	}
@@ -75,6 +108,7 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, _ http
 			title = string(r[:200])
 		}
 	}
+	technologies := extractHTTPTechnologies(headers, body)
 	sc := statusCode
 	bodyLen := int64(len(body))
 	id, err := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
@@ -82,9 +116,16 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, _ http
 		StatusCode:    &sc,
 		ContentLength: &bodyLen,
 		PageTitle:     title,
+		Technologies:  technologies,
 		TaskID:        t.taskID,
 	})
 	if err != nil || id <= 0 {
+		return
+	}
+	// A redirect with no title and no fingerprint is a half-observed origin. Keep
+	// the status row but leave the dedup flag clear so the real landing page can
+	// fill the title and technologies later in the same run.
+	if isRedirectStatus(statusCode) && title == "" && len(technologies) == 0 {
 		return
 	}
 	t.seenHTTPMu.Lock()
@@ -107,9 +148,193 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, _ http
 		domain = ""
 	}
 	_ = t.as.AddAutoScope(t.taskID, "service", domain, originURL, ip)
-	if t.enrich != nil && domain != "" {
+	if domain != "" && !isPrivateOrInternalHost(domain) && t.enrich != nil {
 		t.enrich.ResolveDomain(id, domain)
 	}
+	// The favicon hash is a stable cross-host fingerprint. Fetch it once per newly
+	// observed origin, in the background, so the registration path stays fast.
+	go t.fillFaviconMMH3(originURL)
+}
+
+// isRedirectStatus reports whether a status code is a redirect that may be
+// followed by a real landing page.
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// isPrivateOrInternalHost filters hosts that must never be sent to public DNS:
+// a private/loopback/link-local address, a dotless short name, or an internal
+// TLD. Resolving these through the public resolver leaks internal topology.
+func isPrivateOrInternalHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	}
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	for _, suffix := range []string{".local", ".internal", ".lan", ".corp", ".intra"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractHTTPTechnologies collects product markers from response headers, session
+// cookies and the page markup. Header and generator values keep their version so
+// the record is still informative; the family fingerprint normalizes them later.
+func extractHTTPTechnologies(headers http.Header, body []byte) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[strings.ToLower(v)] {
+			return
+		}
+		seen[strings.ToLower(v)] = true
+		out = append(out, v)
+	}
+	if headers != nil {
+		for _, key := range []string{"Server", "X-Powered-By"} {
+			for _, raw := range headers.Values(key) {
+				for _, part := range strings.Split(raw, ",") {
+					add(part)
+				}
+			}
+		}
+		for _, raw := range headers.Values("Set-Cookie") {
+			name := strings.TrimSpace(strings.SplitN(raw, "=", 2)[0])
+			if tech, ok := cookieTechnology[strings.ToLower(name)]; ok {
+				add(tech)
+			}
+		}
+	}
+	for _, re := range []*regexp.Regexp{metaGeneratorRe, metaGeneratorReversedRe} {
+		if m := re.FindSubmatch(body); m != nil {
+			add(string(m[1]))
+		}
+	}
+	for _, m := range scriptSrcRe.FindAllSubmatch(body, -1) {
+		src := strings.ToLower(string(m[1]))
+		for _, entry := range scriptTechnology {
+			if strings.Contains(src, entry.fragment) {
+				add(entry.name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// fillFaviconMMH3 fetches /favicon.ico once for a newly registered origin and
+// stores the Shodan-compatible MMH3 hash. It reuses the same proxy and transport
+// policy as http_request, with a short timeout, and ignores HTML error pages.
+func (t *ToolSet) fillFaviconMMH3(originURL string) {
+	if t == nil || t.as == nil {
+		return
+	}
+	u, err := url.Parse(originURL)
+	if err != nil {
+		return
+	}
+	u.Path = "/favicon.ico"
+	u.RawQuery = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = withHTTPProxyURL(ctx, t.httpCfg.Proxy)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", defaultHTTPUserAgent)
+	client := newHTTPClient(t.httpCfg, false, false, newRecordingCookieJar(), "auto")
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.Contains(ct, "text/html") {
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if len(body) == 0 {
+		return
+	}
+	hash := faviconMMH3Base64(body)
+	if hash == "" {
+		return
+	}
+	_, _ = t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: originURL, FaviconMMH3: hash})
+}
+
+// faviconMMH3Base64 returns the signed 32-bit MurmurHash3 of Python's
+// base64.encodebytes output, which is the value Shodan reports as favicon hash.
+func faviconMMH3Base64(data []byte) string {
+	encoded := base64.StdEncoding.EncodeToString(data)
+	var b strings.Builder
+	for len(encoded) > 76 {
+		b.WriteString(encoded[:76])
+		b.WriteByte('\n')
+		encoded = encoded[76:]
+	}
+	b.WriteString(encoded)
+	b.WriteByte('\n')
+	h := murmur3Sum32([]byte(b.String()))
+	return strconv.FormatInt(int64(h), 10)
+}
+
+func murmur3Sum32(data []byte) int32 {
+	const (
+		c1 = 0xcc9e2d51
+		c2 = 0x1b873593
+	)
+	length := len(data)
+	var h uint32
+	for len(data) >= 4 {
+		k := uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
+		data = data[4:]
+		k *= c1
+		k = bits.RotateLeft32(k, 15)
+		k *= c2
+		h ^= k
+		h = bits.RotateLeft32(h, 13)
+		h = h*5 + 0xe6546b64
+	}
+	var k uint32
+	switch len(data) {
+	case 3:
+		k ^= uint32(data[2]) << 16
+		fallthrough
+	case 2:
+		k ^= uint32(data[1]) << 8
+		fallthrough
+	case 1:
+		k ^= uint32(data[0])
+		k *= c1
+		k = bits.RotateLeft32(k, 15)
+		k *= c2
+		h ^= k
+	}
+	h ^= uint32(length)
+	h ^= h >> 16
+	h *= 0x85ebca6b
+	h ^= h >> 13
+	h *= 0xc2b2ae35
+	h ^= h >> 16
+	return int32(h)
 }
 
 // assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
@@ -748,12 +973,16 @@ func splitLines(s string) []string {
 
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	return append([]actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
 		// http_request：进程内轻量发包，登录会话 Cookie 与 Bash 的 curl 共用任务级文件。
 		t.httpRequest(),
+		// python_exec：直接运行 Python 3，代码里的引号与反斜杠不需要 shell 转义；
+		// read_output 按行分页读取超长产物，单行截断，避免整文件读入内存。
+		t.pythonExec(),
+		t.readOutput(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),
@@ -769,7 +998,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.requestArbitration(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
-	}
+	}, t.IntranetTools()...)
 }
 
 // MainAgentTools returns the human-interface tool set.
@@ -801,6 +1030,7 @@ func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
 	all := append(append(t.MainAgentTools(), t.PlannerTools()...), t.WorkerTools()...)
+	all = append(all, t.IntranetTools()...)
 	for _, tool := range all {
 		if !seen[tool.Name()] {
 			seen[tool.Name()] = true

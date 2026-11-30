@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -53,7 +54,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		// pentest（独立渗透 agent）默认绑：查资产 / 插资产 / 报漏洞 / 查漏洞 / 查企业。
 		// 新库由此 seed 写入；老库由 seedPentestDefaultBindings 迁移。
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest()},
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.pythonExec(), ts.readOutput(), ts.pivotOpen(), ts.pivotList(), ts.pivotClose(), ts.pivotEnv(), ts.netContext(), ts.netProbe(), ts.sshExec(), ts.dbInspect(), ts.tcpSend(), ts.listenerStart(), ts.listenerSessions(), ts.listenerStop(), ts.credentialList(), ts.credentialAdd(), ts.sessionLogin(), ts.webRecon()},
 	}
 }
 
@@ -64,7 +65,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 //
 // goal_met：绕过逐个 prove_goal、直接从全局宣布【整个任务完成】,权重大且有误判风险,又与
 // 「prove_goal 标记最后一个目标 → 自动收官」重复,故默认不给任何 agent,需要时再手动绑。
-var defaultUnbound = map[string]bool{"goal_met": true}
+var defaultUnbound = map[string]bool{"goal_met": true, "ssrf_encode": true}
 
 // BuiltinToolSeeds 把各 agent 的内置工具集去重合并成 seed 列表：同名工具（如 list_assets
 // 多个 agent 都有）合成一条，Agents 取并集；defaultUnbound 里的工具则强制绑定为空。
@@ -140,8 +141,29 @@ type overriddenTool struct {
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
+// AcceptsRawInput forwards the decorated tool's answer; schema overriding and
+// argument repair are independent jobs.
+func (o *overriddenTool) AcceptsRawInput() bool {
+	if r, ok := o.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	// Raw-input tools parse untrusted bytes themselves. injectDefaults already
+	// leaves a non-object input untouched, and this check makes the intent
+	// explicit: a repaired call's original bytes must reach the handler.
+	if o.AcceptsRawInput() && !isJSONObject(in) {
+		return o.CoreTool.Call(ctx, in, tc)
+	}
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
+}
+
+// isJSONObject reports whether raw is a JSON object without decoding its values.
+func isJSONObject(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")
 }
 
 // injectDefaults fills scalar parameter defaults declared in the (possibly edited)

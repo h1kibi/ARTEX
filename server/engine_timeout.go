@@ -10,6 +10,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/hostruntime"
 )
 
 // 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
@@ -149,6 +150,8 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 // deadlineCoordinator waits until the task's absolute deadline, then runs the settle
 // sequence. Absolute wall-clock: it keeps counting through pauses.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
+	detector := hostruntime.NewSuspendDetector(30 * time.Second)
+	_, _ = detector.ObserveSleep(0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -163,6 +166,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			if sleepCtx(ctx, deadlinePollInterval) { // not yet stamped (task hasn't really run)
 				return
 			}
+			_, _ = detector.ObserveSleep(deadlinePollInterval)
 			continue
 		}
 		if remaining := time.Until(time.Unix(dl, 0)); remaining > 0 {
@@ -173,11 +177,44 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			if sleepCtx(ctx, nap) {
 				return
 			}
+			if drift, suspended := detector.ObserveSleep(nap); suspended {
+				e.handleHostSuspend(t, drift)
+			}
 			continue
+		}
+		if drift, suspended := detector.ObserveSleep(0); suspended {
+			e.handleHostSuspend(t, drift)
+			if time.Until(time.Unix(e.taskDeadline(t), 0)) > 0 {
+				continue
+			}
 		}
 		e.settleTask(ctx, t)
 		return
 	}
+}
+
+func (e *Engine) handleHostSuspend(t *Task, drift time.Duration) {
+	if e == nil || e.m == nil || t == nil || drift <= 0 {
+		return
+	}
+	if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		return
+	}
+	newDL, err := e.m.ExtendTaskDeadline(t.ID, drift)
+	if err != nil {
+		log.Printf("[deadline] task %s 休眠顺延截止时间失败: %v", t.ID, err)
+		return
+	}
+	if newDL > 0 {
+		e.deadline.Store(t.ID, newDL)
+	}
+	secs := int64(drift.Seconds())
+	e.emitActivity(t, db.Activity{
+		Worker:  "system",
+		Kind:    "host_suspend",
+		Summary: fmt.Sprintf("检测到宿主休眠或进程冻结 %d 秒，已顺延任务截止时间", secs),
+		Detail:  fmt.Sprintf("墙钟间隔超出睡眠预期 %s，新的截止时间为 %s", drift.Round(time.Second), time.Unix(newDL, 0).Format("2006-01-02 15:04:05")),
+	})
 }
 
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
@@ -197,7 +234,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		if time.Now().After(hardStop) {
 			log.Printf("[deadline] task %s drain 超时(%s),硬取消在跑 run", t.ID, settleDrainGrace)
 			e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
-			_ = sleepCtx(ctx, 3*time.Second) // 给 worker 分支一点时间落库/归类
+			_ = sleepCtx(ctx, 3*time.Second) // 给 worker 分支一点时间写入数据库/归类
 			break
 		}
 		if sleepCtx(ctx, 500*time.Millisecond) {
@@ -212,16 +249,24 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 	defer e.decInflight(t.ID)
 
-	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
+	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先标记 done,
 	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
 	status := "timeout"
+	finishReason := "timeout"
 	if met {
 		status = "done"
+		finishReason = "completed"
+		if planner, _ := e.snapshotFor(t); planner != nil {
+			tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+			if planner.ConsumeManualFinish(tTaskID) {
+				finishReason = "manual_finish"
+			}
+		}
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	won, err := e.m.SetTaskStatusGuardedWithReason(t.ID, status, finishReason)
 	switch {
 	case err != nil:
-		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
+		log.Printf("[deadline] task %s 写入终态失败: %v", t.ID, err)
 	case won:
 		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
 	default:
@@ -259,6 +304,9 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("任务超时收尾·终局判定(第 %d 轮)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if e.m != nil {
+		fctx = agent.WithTaskRuntime(fctx, e.m.taskRuntimeFor(fctx, tTaskID))
+	}
 	e.BeginLLMCall(t.ID)
 	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit)
 	e.EndLLMCall(t.ID)

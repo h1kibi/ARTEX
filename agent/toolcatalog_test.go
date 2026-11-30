@@ -37,6 +37,12 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
+	if !defaultUnbound["ssrf_encode"] {
+		t.Errorf("ssrf_encode must be marked defaultUnbound")
+	}
+	if se, ok := byKey["ssrf_encode"]; ok && len(se.Agents) != 0 {
+		t.Errorf("ssrf_encode agents = %v, want empty default bindings", se.Agents)
+	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
 	// seeded — every agent owns them; they flow through ToolResolve untouched.
 	for _, k := range []string{"Bash", "Read", "Write", "Edit", "Grep", "sleep"} {
@@ -80,5 +86,29 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 	}
 	if seen["limit"] != float64(9) {
 		t.Errorf("limit = %v, want 9 (no override)", seen["limit"])
+	}
+}
+
+// Record_fact and report_finding parse their own arguments, so both decorators
+// used by the runtime (DB override and panic guard) must forward AcceptsRawInput.
+func TestRawInputSurvivesDecorateAndGuard(t *testing.T) {
+	ts := NewToolSet(nil, "")
+	for _, tool := range []actool.CoreTool{ts.RecordFactTool(), ts.AddFindingTool()} {
+		decorated := DecorateTool(tool, "", nil)
+		guarded := guardPanic(decorated)
+		raw, ok := guarded.(interface{ AcceptsRawInput() bool })
+		if !ok {
+			t.Fatalf("%s lost AcceptsRawInput after decoration", tool.Name())
+		}
+		if !raw.AcceptsRawInput() {
+			t.Fatalf("%s reports AcceptsRawInput=false after decoration", tool.Name())
+		}
+	}
+	// A non-raw tool must keep reporting false through the same wrappers.
+	plain := ts.listAssets()
+	guarded := guardPanic(DecorateTool(plain, "", nil))
+	raw, ok := guarded.(interface{ AcceptsRawInput() bool })
+	if !ok || raw.AcceptsRawInput() {
+		t.Fatalf("non-raw tool %s reported raw input", plain.Name())
 	}
 }

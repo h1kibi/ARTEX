@@ -76,6 +76,17 @@ func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreToo
 
 type guardedTool struct{ actool.CoreTool }
 
+// AcceptsRawInput forwards the wrapped tool's own answer. The harness discovers
+// this optional method by type assertion, so the guard wrapper must not hide it:
+// a raw-input tool wrapped here would otherwise fall back to schema validation
+// and lose the repair path that made it raw-input in the first place.
+func (g *guardedTool) AcceptsRawInput() bool {
+	if r, ok := g.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {

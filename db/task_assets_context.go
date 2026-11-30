@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"net/url"
 	"sort"
 	"strconv"
@@ -26,23 +27,27 @@ target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+  JOIN context_tasks ctx ON true
+  JOIN task_scope ts ON ts.task_id=ctx.task_id AND (
+       (ts.kind='company'     AND a.company_id = ts.company_id
+                              AND (a.network_zone = 'global' OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='root_domain' AND a.root_domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='subdomain'   AND a.domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+                                  AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='keyword' AND (
          strpos(lower(COALESCE(a.domain,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.url,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.app_name,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.service_name,'')), lower(ts.value)) > 0
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -81,23 +86,27 @@ context_tasks AS (
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+  JOIN context_tasks ctx ON true
+  JOIN task_scope ts ON ts.task_id=ctx.task_id AND (
+       (ts.kind='company'     AND a.company_id = ts.company_id
+                              AND (a.network_zone = 'global' OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='root_domain' AND a.root_domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='subdomain'   AND a.domain = ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+                                  AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='keyword' AND (
          strpos(lower(COALESCE(a.domain,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.url,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.app_name,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.service_name,'')), lower(ts.value)) > 0
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
@@ -105,7 +114,8 @@ target AS (
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''),
+       ts.network_zone, ts.origin_asset_id
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 LEFT JOIN companies c ON c.id=ts.company_id
@@ -118,11 +128,16 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason); err != nil {
+		var originID sql.NullInt64
+		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason, &scope.NetworkZone, &originID); err != nil {
 			return nil, err
 		}
 		if companyID > 0 {
 			scope.CompanyID = &companyID
+		}
+		if originID.Valid {
+			origin := originID.Int64
+			scope.OriginAssetID = &origin
 		}
 		out = append(out, scope)
 	}
@@ -224,23 +239,27 @@ context_assets AS (
   UNION
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id=ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain=ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain=ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+  JOIN context_tasks ctx ON true
+  JOIN task_scope ts ON ts.task_id=ctx.task_id AND (
+       (ts.kind='company'     AND a.company_id=ts.company_id
+                              AND (a.network_zone = 'global' OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='root_domain' AND a.root_domain=ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind='subdomain'   AND a.domain=ts.domain
+                              AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+                                  AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='keyword' AND (
          strpos(lower(COALESCE(a.domain,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.url,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.app_name,'')), lower(ts.value)) > 0
          OR strpos(lower(COALESCE(a.service_name,'')), lower(ts.value)) > 0
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+       ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)

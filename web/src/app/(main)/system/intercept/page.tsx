@@ -9,6 +9,7 @@ import {
   PlusIcon,
   ShieldAlertIcon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -109,15 +110,21 @@ function sdkTool(key: string, description: string): Tool {
 }
 
 const SDK_EXEC: Tool[] = [
-  sdkTool("Bash",        "在 shell 中执行命令"),
-  sdkTool("WebFetch",    "发起 HTTP/HTTPS 请求（含代理支持）"),
-  sdkTool("http_request", "发起单次 HTTP/HTTPS 请求（含会话 Cookie 与代理支持）"),
-  sdkTool("web_search",  "网络搜索"),
-  sdkTool("shell_open",  "开启持久 PTY 交互会话"),
-  sdkTool("shell_send",  "向交互会话发送输入"),
-  sdkTool("shell_read",  "读取交互会话输出"),
-  sdkTool("shell_close", "关闭交互会话"),
-  sdkTool("shell_list",  "列出所有交互会话"),
+  sdkTool("Bash",           "在 shell 中执行命令"),
+  sdkTool("python_exec",    "直接调用 Python 解释器执行脚本"),
+  sdkTool("http_request",   "发起单次 HTTP/HTTPS 请求（含会话 Cookie 与代理支持）"),
+  sdkTool("WebFetch",       "发起 HTTP/HTTPS 请求（含代理支持）"),
+  sdkTool("net_probe",      "并发探测目标端口、TLS 证书与 HTTP 指纹"),
+  sdkTool("ssh_exec",       "通过 SSH 在远端主机执行命令或读取文件"),
+  sdkTool("db_inspect",     "连接数据库执行只读探查与表结构查询"),
+  sdkTool("tcp_send",       "建立 TCP/TLS 连接并收发原始字节"),
+  sdkTool("listener_start", "启动任务级回连接收监听端口"),
+  sdkTool("web_search",     "网络搜索"),
+  sdkTool("shell_open",     "开启持久 PTY 交互会话"),
+  sdkTool("shell_send",     "向交互会话发送输入"),
+  sdkTool("shell_read",     "读取交互会话输出"),
+  sdkTool("shell_close",    "关闭交互会话"),
+  sdkTool("shell_list",     "列出所有交互会话"),
 ];
 
 const SDK_WRITE: Tool[] = [
@@ -157,6 +164,7 @@ type RuleForm = {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  tool_scope: string[];
 };
 
 const defaultForm = (): RuleForm => ({
@@ -171,6 +179,7 @@ const defaultForm = (): RuleForm => ({
   timeout_enabled: true,
   timeout_seconds: 60,
   timeout_action: "deny",
+  tool_scope: [],
 });
 
 // ---- small components ----
@@ -449,6 +458,7 @@ export default function InterceptPage() {
   const [saving, setSaving]   = React.useState(false);
   const [regexErr, setRegexErr] = React.useState("");
   const [regexWarn, setRegexWarn] = React.useState(false); // true = JS 无法解析但可能是合法 Go 语法
+  const [toolScopeInput, setToolScopeInput] = React.useState("");
 
   // ---- tool scope dialog ----
   const [scopeOpen, setScopeOpen]       = React.useState(false);
@@ -500,10 +510,17 @@ export default function InterceptPage() {
 
   function set(patch: Partial<RuleForm>) { setForm(f => ({ ...f, ...patch })); }
 
+  function ensureToolsLoaded() {
+    if (allTools.length > 0) return;
+    void api.tools().then(setAllTools).catch(() => {});
+  }
+
   function openNew() {
     setEditing(null);
     setForm(defaultForm());
+    setToolScopeInput("");
     setRegexErr("");
+    ensureToolsLoaded();
     setOpen(true);
   }
 
@@ -515,9 +532,29 @@ export default function InterceptPage() {
       pattern: rule.pattern, action: rule.action, message: rule.message,
       timeout_enabled: rule.timeout_enabled, timeout_seconds: rule.timeout_seconds,
       timeout_action: rule.timeout_action,
+      tool_scope: rule.tool_scope ?? [],
     });
+    setToolScopeInput("");
     setRegexErr("");
+    ensureToolsLoaded();
     setOpen(true);
+  }
+
+  function toggleRuleToolScope(toolKey: string) {
+    setForm((f) => {
+      const exists = f.tool_scope.includes(toolKey);
+      return {
+        ...f,
+        tool_scope: exists ? f.tool_scope.filter((k) => k !== toolKey) : [...f.tool_scope, toolKey],
+      };
+    });
+  }
+
+  function addCustomRuleToolScope() {
+    const key = toolScopeInput.trim();
+    if (!key) return;
+    setForm((f) => (f.tool_scope.includes(key) ? f : { ...f, tool_scope: [...f.tool_scope, key] }));
+    setToolScopeInput("");
   }
 
   async function handleSave() {
@@ -600,6 +637,10 @@ export default function InterceptPage() {
   }
 
   const toolGroups = React.useMemo(() => groupTools(allTools), [allTools]);
+  const selectableScopeKeys = React.useMemo(
+    () => [...SDK_EXEC, ...SDK_WRITE, ...allTools.filter((t) => !SDK_KEYS.has(t.key))].map((t) => t.key),
+    [allTools],
+  );
 
   // ---- render ----
 
@@ -689,6 +730,7 @@ export default function InterceptPage() {
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="w-[72px]">优先级</TableHead>
                   <TableHead>名称</TableHead>
+                  <TableHead className="w-[180px]">适用工具</TableHead>
                   <TableHead className="w-[90px]">目标</TableHead>
                   <TableHead className="w-[80px]">类型</TableHead>
                   <TableHead>模式</TableHead>
@@ -704,6 +746,24 @@ export default function InterceptPage() {
                       <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
                     </TableCell>
                     <TableCell className="font-medium text-sm">{rule.name}</TableCell>
+                    <TableCell className="max-w-[200px]">
+                      {rule.tool_scope && rule.tool_scope.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1" title={rule.tool_scope.join("、")}>
+                          {rule.tool_scope.slice(0, 3).map((t) => (
+                            <Badge key={t} variant="outline" className="px-1.5 py-0 font-mono text-[11px] font-normal">
+                              {t}
+                            </Badge>
+                          ))}
+                          {rule.tool_scope.length > 3 && (
+                            <span className="text-muted-foreground text-xs tabular-nums">
+                              +{rule.tool_scope.length - 3}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">全部工具</span>
+                      )}
+                    </TableCell>
                     <TableCell>
                       <span className="text-xs text-muted-foreground">
                         {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
@@ -788,6 +848,79 @@ export default function InterceptPage() {
             </Field>
 
             <Separator />
+
+            <Field label="适用工具（留空表示全部工具）">
+              <div className="space-y-2">
+                {form.tool_scope.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {form.tool_scope.map((t) => (
+                      <Badge key={t} variant="secondary" className="gap-1 font-mono text-xs">
+                        {t}
+                        <button
+                          type="button"
+                          onClick={() => toggleRuleToolScope(t)}
+                          aria-label={`移除适用工具 ${t}`}
+                          className="text-muted-foreground hover:text-foreground"
+                        >
+                          <XIcon className="size-3" />
+                        </button>
+                      </Badge>
+                    ))}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-5 px-1.5 text-xs"
+                      onClick={() => set({ tool_scope: [] })}
+                    >
+                      清空
+                    </Button>
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-1">
+                  {selectableScopeKeys.map((key) => {
+                    const active = form.tool_scope.includes(key);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => toggleRuleToolScope(key)}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                          active
+                            ? "border-primary bg-primary/15 text-primary font-medium"
+                            : "border-border text-muted-foreground hover:bg-muted"
+                        }`}
+                      >
+                        {key}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Input
+                    className="h-8 font-mono text-xs"
+                    placeholder="输入其它或 MCP 工具名后回车"
+                    value={toolScopeInput}
+                    onChange={(e) => setToolScopeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addCustomRuleToolScope();
+                      }
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!toolScopeInput.trim()}
+                    onClick={addCustomRuleToolScope}
+                  >
+                    添加
+                  </Button>
+                </div>
+              </div>
+            </Field>
 
             <Field label="匹配目标">
               <Select

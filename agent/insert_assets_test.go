@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -446,5 +447,46 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 	}
 	if stored != 0 {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
+	}
+}
+
+func TestExtractHTTPTechnologies(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("Server", "nginx/1.25.3")
+	headers.Set("X-Powered-By", "PHP/8.2.10")
+	headers.Add("Set-Cookie", "rememberMe=deleteMe; Path=/")
+	headers.Add("Set-Cookie", "laravel_session=abc; Path=/")
+	body := []byte(`<html><head><meta name="generator" content="WordPress 6.4"><script src="/static/js/vue.min.js"></script></head></html>`)
+	techs := extractHTTPTechnologies(headers, body)
+	joined := strings.Join(techs, "|")
+	for _, want := range []string{"nginx/1.25.3", "PHP/8.2.10", "Shiro", "Laravel", "WordPress 6.4", "Vue"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("technology %q missing from %v", want, techs)
+		}
+	}
+}
+
+func TestPrivateOrInternalHostFilter(t *testing.T) {
+	for _, host := range []string{"10.1.2.3", "192.168.1.10", "127.0.0.1", "::1", "localhost", "intranet", "db.local", "svc.internal", "host.lan", "app.corp", "x.intra"} {
+		if !isPrivateOrInternalHost(host) {
+			t.Errorf("%s should be treated as private/internal", host)
+		}
+	}
+	for _, host := range []string{"example.com", "www.example.com", "8.8.8.8", "api.example.org"} {
+		if isPrivateOrInternalHost(host) {
+			t.Errorf("%s should be resolved through public DNS", host)
+		}
+	}
+}
+
+func TestMurmur3KnownVector(t *testing.T) {
+	if got := murmur3Sum32([]byte("hello")); got != 613153351 {
+		t.Fatalf("murmur3(hello) = %d, want 613153351", got)
+	}
+	if got := murmur3Sum32(nil); got != 0 {
+		t.Fatalf("murmur3(empty) = %d, want 0", got)
+	}
+	if got := faviconMMH3Base64([]byte{0x00, 0x01, 0x02}); got == "" {
+		t.Fatal("favicon hash is empty")
 	}
 }

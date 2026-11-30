@@ -89,10 +89,14 @@ import type {
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
+  TaskCredential,
+  TaskCredentialInput,
+  TaskCredentialsResponse,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
+  TaskPivotsResponse,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -265,6 +269,8 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    autoPivotScope?: boolean;
+    pivotCloudMetadata?: boolean;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -279,9 +285,19 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      ...(input.autoPivotScope !== undefined ? { auto_pivot_scope: input.autoPivotScope } : {}),
+      ...(input.pivotCloudMetadata !== undefined ? { pivot_cloud_metadata: input.pivotCloudMetadata } : {}),
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
+  updateTask: (
+    id: string,
+    input: {
+      name?: string;
+      pinned?: boolean;
+      auto_pivot_scope?: boolean;
+      pivot_cloud_metadata?: boolean;
+    },
+  ) => patch<Task>(`/tasks/${encodeURIComponent(id)}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -455,6 +471,28 @@ export const api = {
     const qs = query.includeSources ? "?include_sources=1" : "";
     return get<EvidenceResponse>(`/tasks/${id}/evidence${qs}`);
   },
+  taskPivots: (id: string) =>
+    get<TaskPivotsResponse>(`/tasks/${encodeURIComponent(id)}/pivots`).then((r) => ({
+      pivots: arr(r.pivots),
+      footholds: arr(r.footholds).map((f) => ({
+        ...f,
+        internal_nics: arr(f.internal_nics),
+      })),
+    })),
+  taskCredentials: (id: string) =>
+    get<TaskCredentialsResponse>(`/tasks/${encodeURIComponent(id)}/credentials`).then((r) => ({
+      credentials: arr(r.credentials),
+      matches: arr(r.matches).map((m) => ({
+        ...m,
+        target_asset_ids: arr(m.target_asset_ids),
+      })),
+    })),
+  addTaskCredential: (id: string, body: TaskCredentialInput) =>
+    post<{ credential: TaskCredential }>(`/tasks/${encodeURIComponent(id)}/credentials`, body),
+  deleteTaskCredential: (id: string, credId: number | string) =>
+    del<{ deleted: number | string }>(
+      `/tasks/${encodeURIComponent(id)}/credentials/${encodeURIComponent(String(credId))}`,
+    ),
 
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
@@ -915,7 +953,7 @@ export const api = {
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
-  // 方式1 文件上传:落到会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
+  // 方式1 文件上传:存入会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
     if (MOCK)
       return {

@@ -53,6 +53,7 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+	manualFinish sync.Map
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -153,6 +154,16 @@ func (p *Planner) currentOpenIntentCap() int {
 	p.capMu.RLock()
 	defer p.capMu.RUnlock()
 	return p.openIntentCap
+}
+
+// ConsumeManualFinish reports and clears whether the latest Plan round for
+// taskID finished via goal_met rather than proving every goal.
+func (p *Planner) ConsumeManualFinish(taskID int64) bool {
+	if p == nil || taskID <= 0 {
+		return false
+	}
+	_, ok := p.manualFinish.LoadAndDelete(taskID)
+	return ok
 }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
@@ -513,6 +524,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
+	tsx.applyTaskRuntime(ctx, taskID)
 	if p.guard != nil {
 		tsx.SetGuardAttributions(p.guard.Attributions)
 	}
@@ -632,5 +644,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
+	if taskID > 0 {
+		if tsx.ManualFinish {
+			p.manualFinish.Store(taskID, true)
+		} else {
+			p.manualFinish.Delete(taskID)
+		}
+	}
 	return tsx.GoalMet, tsx.Reason, err
 }

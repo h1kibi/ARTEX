@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // TagBridge is a local TCP forwarder that injects the run's Proxy-Authorization
@@ -22,9 +23,12 @@ import (
 // HTTPS tunnel inherits the tag for its whole life; a plain HTTP request is sent
 // with Connection: close so each request gets its own tagged connection.
 type TagBridge struct {
-	ln       net.Listener
-	upstream string
-	auth     string
+	ln               net.Listener
+	upstream         string
+	taskID, intentID int64
+	// pivot is re-read for every forwarded connection, so SetPivot switches the
+	// upstream pivot without restarting the listener the client is pointed at.
+	pivot atomic.Int64
 
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -49,15 +53,33 @@ func StartTagBridge(upstreamProxyAddr string, taskID, intentID int64) (*TagBridg
 	if err != nil {
 		return nil, err
 	}
-	raw := tagUser + ":" + TagCredential(taskID, intentID)
 	b := &TagBridge{
 		ln:       ln,
 		upstream: addr,
-		auth:     "Basic " + base64.StdEncoding.EncodeToString([]byte(raw)),
+		taskID:   taskID,
+		intentID: intentID,
 		conns:    map[net.Conn]struct{}{},
 	}
 	go b.serve()
 	return b, nil
+}
+
+// SetPivot selects the pivot index stamped into every new forwarded connection.
+// Zero or negative clears it. Connections already open keep the pivot they were
+// opened with; the next CONNECT or plain request uses the new value.
+func (b *TagBridge) SetPivot(index int) {
+	if b == nil {
+		return
+	}
+	if index < 0 {
+		index = 0
+	}
+	b.pivot.Store(int64(index))
+}
+
+func (b *TagBridge) authHeader() string {
+	raw := tagUser + ":" + TagCredentialWithPivot(b.taskID, b.intentID, int(b.pivot.Load()))
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(raw))
 }
 
 // ProxyURL is the credential-free proxy URL the client is configured with.
@@ -129,9 +151,7 @@ func (b *TagBridge) handle(client net.Conn) {
 		return
 	}
 	lim.lift()
-	if b.auth != "" {
-		req.Header.Set("Proxy-Authorization", b.auth)
-	}
+	req.Header.Set("Proxy-Authorization", b.authHeader())
 
 	if req.Method == http.MethodConnect {
 		target := req.RequestURI

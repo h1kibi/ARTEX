@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,19 +75,35 @@ func (s *Server) wireFindingEvidenceVerification() {
 			// is exactly the hole the impact check exists to close, so those reports
 			// stay `verifying` for a human or the retester.
 			resolvable, total := 0, 0
+			callbackKind := ""
 			for _, ref := range refs {
-				parsed, err := db.ParseEvidenceRef(ref)
-				if err != nil || parsed.Kind != "oast" {
+				kind, id, ok := parseTriageEvidenceRef(ref)
+				if !ok || (kind != "oast" && kind != "listener") {
 					continue
 				}
 				total++
-				if s.m.oastReferenceResolvable(taskID, parsed.ID) {
-					resolvable++
+				switch kind {
+				case "oast":
+					if s.m.oastReferenceResolvable(taskID, id) {
+						resolvable++
+						callbackKind = "oast"
+					}
+				case "listener":
+					if ok, _ := s.m.listenerReferenceResolvable(taskID, explorationID, id); ok {
+						resolvable++
+						if callbackKind == "" {
+							callbackKind = "listener"
+						}
+					}
 				}
 			}
 			if total > 0 && resolvable == total {
 				confirmed = true
-				reason = "引用的带外回调证据可回查"
+				if callbackKind == "listener" {
+					reason = "引用的回连监听证据可回查"
+				} else {
+					reason = "引用的带外回调证据可回查"
+				}
 			}
 		}
 
@@ -100,17 +117,19 @@ func (s *Server) wireFindingEvidenceVerification() {
 			}
 		}
 
-		state := ""
-		logVerb := ""
+		state := agent.TriageVerifying
+		logVerb := "保持待复核"
 		switch {
 		case refuted:
 			state, logVerb = agent.TriageRejected, "复核不通过"
 		case confirmed:
 			state, logVerb = agent.TriageConfirmed, "复核通过"
-		default:
-			return
 		}
-		applied, err := s.m.pg.SetFindingTriageStateIfVersion(findingID, version, state)
+		if strings.TrimSpace(reason) == "" {
+			reason = "现有工具输出与产物尚未达到确认条件"
+		}
+		refs = s.triageRefsFor(findingID, refs)
+		applied, err := s.m.pg.SetFindingTriageResultIfVersion(findingID, version, state, refs, sanitizeTriageReason(reason))
 		if err != nil {
 			log.Printf("[triage] finding %d %s但状态更新失败: %v", findingID, logVerb, err)
 			return
@@ -119,11 +138,74 @@ func (s *Server) wireFindingEvidenceVerification() {
 			// A human, a retester or new evidence settled it while this verdict was
 			// being computed. Theirs wins; a stale background verdict must not
 			// overwrite it.
-			log.Printf("[triage] finding %d %s判定已过期（证据版本或状态已变化），未落库", findingID, logVerb)
+			log.Printf("[triage] finding %d %s判定已过期（证据版本或状态已变化），未写入", findingID, logVerb)
 			return
 		}
 		log.Printf("[triage] finding %d %s（%s）→ %s", findingID, logVerb, strings.TrimSpace(reason), state)
 	}
+}
+
+var triageReasonSecrets = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)\S+`),
+	regexp.MustCompile(`(?i)((?:password|passwd|pwd)\s*[=:]\s*)\S+`),
+	regexp.MustCompile(`(?i)(secret_cipher\s*[=:]\s*)\S+`),
+}
+
+// sanitizeTriageReason masks inline credentials before the reason is stored and
+// mirrored into the graph payload.
+func sanitizeTriageReason(reason string) string {
+	for _, re := range triageReasonSecrets {
+		reason = re.ReplaceAllString(reason, "${1}***")
+	}
+	return reason
+}
+
+// triageRefsFor collects the evidence references a verdict actually used: bound
+// traffic snapshots plus the finding's own pointers.
+func (s *Server) triageRefsFor(findingID int64, refs []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(refs)+2)
+	add := func(ref string) {
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	if traffic, err := s.m.pg.GetFindingTraffic(context.Background(), findingID); err == nil {
+		for _, binding := range traffic.Bindings {
+			if binding.Snapshot.SourceTrafficID != "" {
+				add("traffic:" + binding.Snapshot.SourceTrafficID)
+			}
+		}
+	}
+	for _, ref := range refs {
+		kind, id, ok := parseTriageEvidenceRef(ref)
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "oast", "activity", "traffic", "listener", "db", "node":
+			add(kind + ":" + id)
+		case "artifact":
+			if !isSourceArtifactPath(id) {
+				add("artifact:" + id)
+			}
+		}
+	}
+	return out
+}
+
+// isSourceArtifactPath reports whether an artifact is local script or source
+// code. Such files describe an attack but do not prove it ran, so they cannot
+// corroborate a finding by themselves.
+func isSourceArtifactPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".py", ".sh", ".ps1", ".bat", ".cmd", ".php", ".jsp", ".aspx",
+		".js", ".ts", ".go", ".rb", ".pl":
+		return true
+	}
+	return false
 }
 
 // oastReferenceResolvable reports whether an oast interaction id is known AND
@@ -250,24 +332,38 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 	}
 	var activityIDs []int64
 	var artifacts []string
+	var listenerIDs []string
+	var dbIDs []string
 	seenActivity := map[int64]bool{}
 	seenArtifact := map[string]bool{}
+	seenListener := map[string]bool{}
+	seenDB := map[string]bool{}
 	for _, ref := range allRefs {
-		parsed, perr := db.ParseEvidenceRef(ref)
-		if perr != nil {
+		kind, id, ok := parseTriageEvidenceRef(ref)
+		if !ok {
 			continue
 		}
-		switch parsed.Kind {
+		switch kind {
 		case "activity":
-			id, ierr := strconv.ParseInt(parsed.ID, 10, 64)
-			if ierr == nil && id > 0 && !seenActivity[id] {
-				seenActivity[id] = true
-				activityIDs = append(activityIDs, id)
+			aid, ierr := strconv.ParseInt(id, 10, 64)
+			if ierr == nil && aid > 0 && !seenActivity[aid] {
+				seenActivity[aid] = true
+				activityIDs = append(activityIDs, aid)
 			}
 		case "artifact":
-			if !seenArtifact[parsed.ID] {
-				seenArtifact[parsed.ID] = true
-				artifacts = append(artifacts, parsed.ID)
+			if !seenArtifact[id] {
+				seenArtifact[id] = true
+				artifacts = append(artifacts, id)
+			}
+		case "listener":
+			if !seenListener[id] {
+				seenListener[id] = true
+				listenerIDs = append(listenerIDs, id)
+			}
+		case "db":
+			if !seenDB[id] {
+				seenDB[id] = true
+				dbIDs = append(dbIDs, id)
 			}
 		}
 	}
@@ -293,12 +389,23 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 				continue
 			}
 			if !httpSuccessStatus(status) {
-				// A body on a 4xx/5xx is an error page. Remember its artifact so
-				// the automatic http-*.body scan below ignores it too.
-				if artifact != "" {
-					excludedBodies[artifact] = true
+				// Most non-2xx bodies are error pages. Two shapes can still carry
+				// evidence: a redirect that issues a session (Set-Cookie), and a 500
+				// that echoes a database/framework error. Both still need the strict
+				// anchor match below; the status alone never confirms a finding.
+				admissible := false
+				switch status {
+				case 301, 302, 303, 307, 308:
+					admissible = hasSetCookieHeader(snap.Detail)
+				case 500:
+					admissible = hasFrameworkError(body)
 				}
-				continue
+				if !admissible {
+					if artifact != "" {
+						excludedBodies[artifact] = true
+					}
+					continue
+				}
 			}
 			// Only the response body is evidence; url:/header metadata is not.
 			if body == "" || isLoginBounce(body) {
@@ -313,6 +420,9 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 			}
 			corpus = append(corpus, text)
 			for _, p := range spillOutputPaths(text) {
+				if isSourceArtifactPath(p) {
+					continue
+				}
 				if path, ok := s.confinedFile(spillRoot, p); ok {
 					if body := readFileHead(path, 256<<10); body != "" {
 						corpus = append(corpus, body)
@@ -334,7 +444,7 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 				continue
 			}
 			base := filepath.Base(clean)
-			if !httpBodyArtifactAllowed(base, excludedBodies) {
+			if isSourceArtifactPath(base) || !httpBodyArtifactAllowed(base, excludedBodies) {
 				continue
 			}
 			_, _, isHTTPBody := parseHTTPBodyFileName(base)
@@ -390,6 +500,14 @@ func (s *Server) corroborateFromToolOutputs(ctx context.Context, taskID, explora
 		}
 	}
 
+	for _, lid := range listenerIDs {
+		if ok, preview := s.m.listenerReferenceResolvable(taskID, explorationID, lid); ok && preview != "" {
+			corpus = append(corpus, preview)
+		}
+	}
+	for _, dbID := range dbIDs {
+		corpus = append(corpus, s.m.dbReferenceOutputs(explorationID, dbID)...)
+	}
 	if matched, _ := agent.MatchEvidenceInOutputs(f.VulnClass, f.Summary, f.Evidence, corpus); matched {
 		return true, "证据关键输出已在真实工具执行记录或任务产物中核实"
 	}
@@ -425,6 +543,52 @@ func httpSuccessStatus(status int) bool {
 	switch status {
 	case 200, 201, 202, 203, 206:
 		return true
+	}
+	return false
+}
+
+// hasSetCookieHeader reports whether the rendered response carries a non-empty
+// Set-Cookie header. A redirect that establishes a session can be the evidence a
+// finding describes (for example a missing auth check that hands out a cookie).
+func hasSetCookieHeader(detail string) bool {
+	headerBlock := detail
+	if i := strings.Index(headerBlock, "response_headers:"); i >= 0 {
+		headerBlock = headerBlock[i+len("response_headers:"):]
+	}
+	if i := strings.Index(headerBlock, "\nbody:"); i >= 0 {
+		headerBlock = headerBlock[:i]
+	}
+	for _, line := range strings.Split(headerBlock, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToLower(line), "set-cookie:") {
+			continue
+		}
+		if value := strings.TrimSpace(line[len("set-cookie:"):]); value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+var frameworkErrorMarkers = []string{
+	"sqlstate", "you have an error in your sql syntax", "unclosed quotation mark",
+	"pdoexception", "mysqli_sql_exception", "pg::", "postgresql", "ora-0",
+	"system.data.sqlclient", "sqlite error", "sequelize", "mongoose", "typeorm",
+	"django", "werkzeug", "traceback (most recent call last)", "stack trace",
+	"exception in thread", "at java.", "asp.net", "rails",
+}
+
+// hasFrameworkError reports whether a 500 body echoes a database or framework
+// error rather than a generic empty error page.
+func hasFrameworkError(body string) bool {
+	lower := strings.ToLower(body)
+	if len(strings.TrimSpace(lower)) < 20 {
+		return false
+	}
+	for _, marker := range frameworkErrorMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
 	}
 	return false
 }

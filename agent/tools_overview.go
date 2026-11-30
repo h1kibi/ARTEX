@@ -295,6 +295,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		if n.State == "paused" && agg.pausedIntentID == 0 {
 			agg.pausedIntentID = n.ID
+			var pp struct {
+				PausedReason string `json:"paused_reason"`
+			}
+			if json.Unmarshal(n.Payload, &pp) == nil && strings.TrimSpace(pp.PausedReason) != "" {
+				agg.pausedReason = strings.TrimSpace(pp.PausedReason)
+			}
 		}
 		if agg.phase == "" {
 			agg.phase = r.PathPhase
@@ -589,6 +595,12 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	}
 	out["reusable_credentials"] = t.reusableCredentialSummaries(10)
 	out["variant_targets"] = t.variantTargets()
+	out["footholds"] = t.footholdOverview(10)
+	out["credential_matches"] = t.credentialMatches()
+	out["stale_open_intents"] = staleOpenIntents(base["open_intents"])
+	if stage := t.budgetStage(); stage != nil {
+		out["budget_stage"] = stage
+	}
 	if digests, ok := base["cold_digests"]; ok {
 		out["cold_digests"] = digests
 	}
@@ -707,6 +719,64 @@ func (t *ToolSet) reusableCredentialSummaries(limit int) []map[string]any {
 	return out
 }
 
+// variantIgnoredTech lists generic protocol servers and reverse proxies. Two
+// unrelated businesses behind the same Nginx must never be treated as the same
+// component; their differentiating technology or favicon has to match instead.
+var variantIgnoredTech = map[string]bool{
+	"http": true, "https": true, "nginx": true, "apache": true, "httpd": true,
+	"iis": true, "openresty": true, "caddy": true, "tengine": true,
+	"cloudflare": true, "lighttpd": true,
+}
+
+// variantGenericTitles are default pages shared by hosts that have nothing else
+// in common.
+var variantGenericTitles = map[string]bool{
+	"404 not found": true, "403 forbidden": true, "welcome to nginx!": true,
+	"index of /": true, "it works!": true, "test page for the apache http server": true,
+}
+
+// variantFingerprint returns the cross-host component fingerprint of a service
+// asset, in priority order: favicon hash, distinctive technology set, distinctive
+// page title. ServiceName is deliberately not a fallback — "http" would group
+// every web site on the internet.
+func variantFingerprint(a *db.Asset) string {
+	if a == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(a.FaviconMMH3); v != "" {
+		return "fav:" + v
+	}
+	techs := make([]string, 0, len(a.Technologies))
+	seen := map[string]bool{}
+	for _, t := range a.Technologies {
+		n := normalizeVariantTech(t)
+		if n == "" || variantIgnoredTech[n] || seen[n] {
+			continue
+		}
+		seen[n] = true
+		techs = append(techs, n)
+	}
+	if len(techs) > 0 {
+		sort.Strings(techs)
+		return "tech:" + strings.Join(techs, ",")
+	}
+	title := strings.ToLower(strings.TrimSpace(a.PageTitle))
+	if title != "" && !variantGenericTitles[title] && !strings.HasPrefix(title, "index of /") {
+		return "title:" + title
+	}
+	return ""
+}
+
+// normalizeVariantTech strips a version suffix and case so "Nginx/1.25" and
+// "nginx" are the same family token.
+func normalizeVariantTech(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if i := strings.IndexAny(s, "/ "); i > 0 {
+		s = s[:i]
+	}
+	return s
+}
+
 // variantTargets finds sibling assets that share a component fingerprint with an
 // asset already anchored by a confirmed finding, excluding assets that already
 // have a confirmed finding of their own. The planner uses them to push the same
@@ -738,35 +808,12 @@ func (t *ToolSet) variantTargets() []map[string]any {
 		return []map[string]any{}
 	}
 	type component struct {
-		service string
-		techs   []string
+		asset *db.Asset
 	}
-	componentOf := func(a *db.Asset) component {
-		c := component{service: strings.ToLower(strings.TrimSpace(a.ServiceName))}
-		for _, tch := range a.Technologies {
-			tch = strings.ToLower(strings.TrimSpace(tch))
-			if tch != "" {
-				c.techs = append(c.techs, tch)
-			}
-		}
-		return c
-	}
-	fingerprintOf := func(c component) string {
-		if c.service != "" {
-			return c.service
-		}
-		return strings.Join(c.techs, ",")
-	}
+	componentOf := func(a *db.Asset) component { return component{asset: a} }
+	fingerprintOf := func(c component) string { return variantFingerprint(c.asset) }
 	sharesFingerprint := func(c component, fp string) bool {
-		if c.service != "" && c.service == fp {
-			return true
-		}
-		for _, tch := range c.techs {
-			if tch == fp {
-				return true
-			}
-		}
-		return false
+		return fp != "" && variantFingerprint(c.asset) == fp
 	}
 	sourceByID := map[int64]*db.Asset{}
 	for _, r := range taskAssets {
@@ -883,6 +930,9 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "recent_facts", 3, maxBytes)
 	shrinkOverviewList(out, "finding_candidates", 0, maxBytes)
 	shrinkOverviewList(out, "recent_done_intents", 4, maxBytes)
+	shrinkOverviewList(out, "credential_matches", 2, maxBytes)
+	shrinkOverviewList(out, "stale_open_intents", 2, maxBytes)
+	shrinkOverviewList(out, "footholds", 2, maxBytes)
 	if fits() {
 		return
 	}
@@ -920,6 +970,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "milestones", 1, maxBytes)
 	for _, key := range []string{
 		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "coverage",
+		"credential_matches", "stale_open_intents",
 	} {
 		if fits() {
 			return
@@ -1386,4 +1437,98 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		out = append(out, item)
 	}
 	return out
+}
+
+// footholdSummaries is the shared projection for pivot_list and the planner
+// overview: state, reachable verified CIDRs, and the owning asset.
+func footholdSummaries(fs []db.TaskFoothold) []map[string]any {
+	out := make([]map[string]any, 0, len(fs))
+	for _, f := range fs {
+		m := map[string]any{
+			"foothold_id": f.ID, "asset_id": f.AssetID, "pivot_name": f.PivotName,
+			"kind": f.Kind, "privilege": f.Privilege, "state": f.State,
+			"reachable_cidrs": internalNICCIDRs(f.InternalNICs),
+		}
+		if strings.TrimSpace(f.HealthNote) != "" {
+			m["health_note"] = truncateRunesBytes(f.HealthNote, 240)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func (t *ToolSet) footholdOverview(limit int) []map[string]any {
+	if t.footholds == nil || t.taskID <= 0 {
+		return []map[string]any{}
+	}
+	fs, err := t.footholds.ListTaskFootholds(t.taskID)
+	if err != nil {
+		return []map[string]any{}
+	}
+	items := footholdSummaries(fs)
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	return items
+}
+
+// staleOpenIntents surfaces open intents whose premise may have expired: an open
+// intent that has waited more than staleIntentMinutes is shown with its age and
+// the original premise so the planner can retire it via cancel_intent.
+func staleOpenIntents(raw any) []map[string]any {
+	out := []map[string]any{}
+	list, ok := raw.([]map[string]any)
+	if !ok {
+		return out
+	}
+	for _, item := range list {
+		age, _ := item["age_minutes"].(int)
+		if age < staleIntentMinutes {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": item["id"], "summary": item["summary"],
+			"hanging_minutes": age, "origin": item["origin"],
+			"parents": item["parents"], "action": "cancel_intent 退役后可由新前置条件重新开启",
+		})
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
+const staleIntentMinutes = 30
+
+// budgetStage reports early/mid/late from the wired wall-clock budget.
+func (t *ToolSet) budgetStage() map[string]any {
+	if t.budgetProgress == nil {
+		return nil
+	}
+	spent, total := t.budgetProgress(context.Background())
+	if total <= 0 {
+		return nil
+	}
+	ratio := spent / total
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	stage := "late"
+	switch {
+	case ratio < 0.25:
+		stage = "early"
+	case ratio < 0.75:
+		stage = "mid"
+	}
+	return map[string]any{
+		"stage": stage, "spent_pct": int(ratio * 100),
+		"guidance": map[string]string{
+			"early": "优先长链与高价值目标",
+			"mid":   "按证据收敛，补关键验证",
+			"late":  "优先收尾与证据补齐",
+		}[stage],
+	}
 }

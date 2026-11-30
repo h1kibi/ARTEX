@@ -55,6 +55,10 @@ const (
 	staleSessionTTL = 24 * time.Hour
 )
 
+// ProcessBinder attaches optional host-level resource controls to a spawned
+// child process and returns an idempotent cleanup callback.
+var ProcessBinder func(pid int) (cleanup func(), err error)
+
 // Task is a single background process tracked by a Manager. Its mutable fields
 // are guarded by Manager.mu; read snapshots through Manager methods (which copy
 // into TaskInfo).
@@ -77,8 +81,9 @@ type Task struct {
 	// outFilter is the WSL stderr decoder in front of the output file, nil for
 	// a local-shell run. watch flushes it once the process exits so a trailing
 	// partial line is not lost.
-	outFilter *wslNoiseFilter
-	done      chan struct{} // closed by watch when the process exits
+	outFilter    *wslNoiseFilter
+	guardCleanup func()
+	done         chan struct{} // closed by watch when the process exits
 }
 
 func (t *Task) info() TaskInfo {
@@ -394,18 +399,25 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		_ = os.Remove(outPath)
 		return nil, err
 	}
+	var guardCleanup func()
+	if binder := ProcessBinder; binder != nil && cmd.Process != nil {
+		if cleanup, _ := binder(cmd.Process.Pid); cleanup != nil {
+			guardCleanup = sync.OnceFunc(cleanup)
+		}
+	}
 
 	t := &Task{
-		ID:          id,
-		Kind:        kind,
-		Command:     spec.Command,
-		Description: spec.Description,
-		Status:      TaskRunning,
-		StartTime:   time.Now(),
-		OutputPath:  outPath,
-		cmd:         cmd,
-		outFilter:   outFilter,
-		done:        make(chan struct{}),
+		ID:           id,
+		Kind:         kind,
+		Command:      spec.Command,
+		Description:  spec.Description,
+		Status:       TaskRunning,
+		StartTime:    time.Now(),
+		OutputPath:   outPath,
+		cmd:          cmd,
+		outFilter:    outFilter,
+		guardCleanup: guardCleanup,
+		done:         make(chan struct{}),
 	}
 	m.mu.Lock()
 	m.tasks[id] = t
@@ -421,6 +433,9 @@ func (m *Manager) watch(t *Task, f *os.File) {
 	go m.watchSize(t, stop)
 
 	err := t.cmd.Wait()
+	if t.guardCleanup != nil {
+		t.guardCleanup()
+	}
 	close(stop)
 	if t.outFilter != nil {
 		_ = t.outFilter.Close()
@@ -483,6 +498,9 @@ func (m *Manager) terminate(t *Task, status TaskStatus, oversize bool) {
 	m.mu.Unlock()
 	if proc != nil {
 		treeKill(proc)
+	}
+	if t.guardCleanup != nil {
+		t.guardCleanup()
 	}
 }
 

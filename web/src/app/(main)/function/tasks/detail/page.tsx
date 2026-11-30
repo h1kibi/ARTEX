@@ -375,6 +375,14 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {task.goal_status ? (
+            <StatusBadge domain="goalStatus" value={task.goal_status} className="hidden sm:inline-flex" />
+          ) : null}
+          {task.finish_reason ? (
+            <StatusBadge domain="finishReason" value={task.finish_reason} className="hidden sm:inline-flex" />
+          ) : terminal ? (
+            <StatusBadge domain="finishReason" value="unknown" className="hidden sm:inline-flex" />
+          ) : null}
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>

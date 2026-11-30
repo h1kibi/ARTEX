@@ -14,21 +14,46 @@ import (
 )
 
 // Workspace file manager — browse / view / edit / download / upload / delete the
-// shared work dir (s.m.dir), where all agents write their artifacts. Every path is
-// confined to the work dir root (traversal via ".." is neutralised). All routes sit
-// behind requireAuth (see Handler()).
+// shared task artifact tree (data/tasks), where agents write their artifacts.
+// Every path is confined to that root (traversal via ".." is neutralised), and
+// system state beside it is refused by name. All routes sit behind requireAuth.
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
-// wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// wsRoot is the shared artifact tree exposed through the workspace UI. Task
+// artifacts live under data/tasks/<task-id>; system state (traffic, _system,
+// keys) sits beside it and must never be reachable from this page.
+func (s *Server) wsRoot() string {
+	return filepath.Join(filepath.Clean(s.m.dir), "tasks")
+}
+
+// wsReserved reports whether any path segment names protected system state.
+func wsReserved(rel string) bool {
+	normalized := strings.ReplaceAll(rel, "\\", "/")
+	for _, segment := range strings.Split(normalized, "/") {
+		switch strings.ToLower(segment) {
+		case "_system", "traffic", "_ca":
+			return true
+		}
+		if strings.HasSuffix(strings.ToLower(segment), ".key") {
+			return true
+		}
+	}
+	return false
+}
+
+// wsResolve maps a user-supplied relative path to an absolute path INSIDE the
+// workspace root. It returns ok=false if the path would escape the root.
 func (s *Server) wsResolve(rel string) (string, bool) {
-	base := filepath.Clean(s.m.dir)
+	base := s.wsRoot()
+	_ = os.MkdirAll(base, 0o755)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
+	if wsReserved(rel) {
+		return "", false
+	}
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
 	abs := filepath.Clean(filepath.Join(base, clean))
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
@@ -39,7 +64,7 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
-	base := filepath.Clean(s.m.dir)
+	base := s.wsRoot()
 	rel, err := filepath.Rel(base, abs)
 	if err != nil || rel == "." {
 		return ""
@@ -57,6 +82,10 @@ type wsEntry struct {
 
 // GET /api/workspace/list?path=<rel>
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
+	if err := os.MkdirAll(s.wsRoot(), 0o755); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
@@ -144,7 +173,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	if !ok || abs == s.wsRoot() {
 		writeErr(w, 400, "非法路径")
 		return
 	}
@@ -173,7 +202,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	if !ok || abs == s.wsRoot() {
 		writeErr(w, 400, "非法路径")
 		return
 	}
@@ -192,7 +221,7 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if abs == filepath.Clean(s.m.dir) {
+	if abs == s.wsRoot() {
 		writeErr(w, 400, "不能删除工作区根目录")
 		return
 	}

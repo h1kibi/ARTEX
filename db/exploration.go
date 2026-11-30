@@ -522,9 +522,25 @@ func (s *ExplorationStore) CompareAndSetIntentStateWithReason(id int64, expected
 	terminal := IsTerminalIntentState(state)
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, terminal_reason=NULLIF($6,''),
+    payload = CASE WHEN $1='open' THEN payload - 'paused_reason' ELSE payload END,
     worker_started_at = CASE WHEN $1='running' THEN now() ELSE worker_started_at END,
     content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal, reason)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// PauseIntentByProxy parks a running intent when its active pivot degrades,
+// recording paused_reason="paused_by_proxy" without counting a dry run.
+func (s *ExplorationStore) PauseIntentByProxy(id int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='paused', blocked_reason=NULL, terminal_reason=NULL,
+    payload = payload || '{"paused_reason":"paused_by_proxy"}'::jsonb,
+    content_version=content_version+1, completed_at=NULL
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.expID)
 	if err != nil {
 		return false, err
 	}

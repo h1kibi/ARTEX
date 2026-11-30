@@ -247,6 +247,77 @@ func (e *Engine) doDNS(id int64, host string) {
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
+var (
+	reGenerator         = regexp.MustCompile(`(?is)<meta[^>]+name\s*=\s*["']generator["'][^>]*content\s*=\s*["']([^"']+)["']`)
+	reGeneratorReversed = regexp.MustCompile(`(?is)<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']generator["']`)
+	reScriptSrc         = regexp.MustCompile(`(?is)<script[^>]+src\s*=\s*["']([^"']+)["']`)
+)
+
+// enrichmentCookieTech maps a session cookie name to the issuing framework.
+var enrichmentCookieTech = map[string]string{
+	"rememberme":        "Shiro",
+	"jsessionid":        "Java",
+	"phpsessid":         "PHP",
+	"asp.net_sessionid": "ASP.NET",
+	"laravel_session":   "Laravel",
+	"ci_session":        "CodeIgniter",
+}
+
+var enrichmentScriptTech = []struct {
+	fragment string
+	name     string
+}{
+	{"react", "React"}, {"vue", "Vue"}, {"angular", "Angular"},
+	{"jquery", "jQuery"}, {"bootstrap", "Bootstrap"}, {"next", "Next.js"},
+	{"nuxt", "Nuxt"}, {"svelte", "Svelte"}, {"echarts", "ECharts"},
+	{"element-ui", "Element UI"}, {"element-plus", "Element Plus"},
+	{"layui", "Layui"},
+}
+
+// extractHTTPTechnologies mirrors the agent-side extractor: the enrichment probe
+// must record the same header/cookie/markup fingerprints as http_request, or the
+// same origin gets two different technology sets depending on who saw it first.
+func extractHTTPTechnologies(headers http.Header, body []byte) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[strings.ToLower(v)] {
+			return
+		}
+		seen[strings.ToLower(v)] = true
+		out = append(out, v)
+	}
+	for _, key := range []string{"Server", "X-Powered-By"} {
+		for _, raw := range headers.Values(key) {
+			for _, part := range strings.Split(raw, ",") {
+				add(part)
+			}
+		}
+	}
+	for _, raw := range headers.Values("Set-Cookie") {
+		name := strings.TrimSpace(strings.SplitN(raw, "=", 2)[0])
+		if tech, ok := enrichmentCookieTech[strings.ToLower(name)]; ok {
+			add(tech)
+		}
+	}
+	for _, re := range []*regexp.Regexp{reGenerator, reGeneratorReversed} {
+		if m := re.FindSubmatch(body); m != nil {
+			add(string(m[1]))
+		}
+	}
+	for _, m := range reScriptSrc.FindAllSubmatch(body, -1) {
+		src := strings.ToLower(string(m[1]))
+		for _, entry := range enrichmentScriptTech {
+			if strings.Contains(src, entry.fragment) {
+				add(entry.name)
+				break
+			}
+		}
+	}
+	return out
+}
+
 func (e *Engine) doHTTP(id int64, rawURL string) {
 	host := hostOf(rawURL)
 	if host == "" {
@@ -287,6 +358,7 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,
 		PageTitle:     title,
+		Technologies:  extractHTTPTechnologies(resp.Header, body),
 	})
 }
 

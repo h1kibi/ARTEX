@@ -8,7 +8,7 @@ CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger AS $$
 BEGIN NEW.updated_at = now(); RETURN NEW; END;
 $$ LANGUAGE plpgsql;
 
--- 安全的 text→inet 转换：非法值返回 NULL 而不是抛 22P02。assets.ip 是自由文本
+-- 安全的 text→inet 转换：非法值返回 NULL，不会抛 22P02。assets.ip 是自由文本
 -- (Agent / 资产 API 可能写进主机名)，裸转 a.ip::inet 会让单独一行脏数据把整条
 -- 企业归属重算语句打挂。调用方用 try_inet(...) IS NULL 找出这些行并告警。
 -- 不用 pg_input_is_valid 是因为那要 PG16+，这里要兼容更老的存量库。
@@ -80,15 +80,32 @@ CREATE TABLE IF NOT EXISTS assets (
     last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_root_domain  ON assets(domain) WHERE type = 'root_domain';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_ip           ON assets(ip)     WHERE type = 'ip';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_subdomain    ON assets(domain, COALESCE(record_type,'')) WHERE type = 'subdomain';
+-- 网络域：存量行默认 global，新私网写入由写入端显式指定任务域。
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'global';
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS via_asset_id BIGINT REFERENCES assets(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_av3_zone ON assets(network_zone, type);
+CREATE INDEX IF NOT EXISTS idx_av3_via ON assets(via_asset_id) WHERE via_asset_id IS NOT NULL;
+DROP INDEX IF EXISTS uq_av2_root_domain;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_root_domain
+    ON assets(domain, network_zone) WHERE type = 'root_domain';
+DROP INDEX IF EXISTS uq_av2_ip;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_ip
+    ON assets(ip, network_zone) WHERE type = 'ip';
+DROP INDEX IF EXISTS uq_av2_subdomain;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_subdomain
+    ON assets(domain, COALESCE(record_type,''), network_zone) WHERE type = 'subdomain';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_bundle   ON assets(bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_app_name     ON assets(app_name)  WHERE type = 'app' AND bundle_id IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_http ON assets(url) WHERE type = 'service' AND service_type = 'http';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_other
-    ON assets(COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other';
-CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_endpoint     ON assets(url, method) WHERE type = 'endpoint';
+DROP INDEX IF EXISTS uq_av2_service_http;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_service_http
+    ON assets(url, network_zone) WHERE type = 'service' AND service_type = 'http';
+DROP INDEX IF EXISTS uq_av2_service_other;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_service_other
+    ON assets(COALESCE(domain,''), COALESCE(ip,''), port, service_name, network_zone)
+    WHERE type = 'service' AND service_type = 'other';
+DROP INDEX IF EXISTS uq_av2_endpoint;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_endpoint
+    ON assets(url, method, network_zone) WHERE type = 'endpoint';
 CREATE INDEX IF NOT EXISTS idx_av2_company      ON assets(company_id)       WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_company_type ON assets(company_id, type) WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_task_ids     ON assets USING GIN(task_ids);
@@ -385,7 +402,7 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     rate_per_second  DOUBLE PRECISION NOT NULL DEFAULT 0,
     rate_per_minute  DOUBLE PRECISION NOT NULL DEFAULT 0,
     context_window_k INTEGER NOT NULL DEFAULT 0,
-    -- 思考参数拆成两个独立字段：thinking_type=思考开关(''/disabled/enabled)，
+    -- 思考参数分为两个独立字段：thinking_type=思考开关(''/disabled/enabled)，
     -- reasoning_effort=思考强度(''/low/medium/high/xhigh/max)，互不牵连。
     reasoning_effort TEXT NOT NULL DEFAULT '',
     thinking_type    TEXT NOT NULL DEFAULT '',
@@ -467,7 +484,7 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_retry_check CHECK (
     retry_connect_attempts >= -1 AND retry_empty_attempts >= -1 AND retry_stream_attempts >= -1
     AND retry_connect_interval_ms >= 0 AND retry_empty_interval_ms >= 0 AND retry_stream_interval_ms >= 0);
 
--- 思考开关字段 thinking_type，从旧的单一 reasoning_effort 语义一次性拆分而来。
+-- 思考开关字段 thinking_type，从旧的单一 reasoning_effort 语义一次性分开而来。
 -- schema.sql 每次启动都执行，故迁移必须只跑一次：仅当该列尚不存在时才回填，
 -- 否则每次启动都会把用户后来手动设的组合覆盖回去。旧 reasoning_effort 语义：
 --   'off'                    → 显式关闭  → thinking_type='disabled'，强度清空
@@ -488,7 +505,7 @@ BEGIN
 END $$;
 
 -- LLM 轮询熔断状态：某个配置连续失败(余额不足/key 失效/限流)后进入冷却，冷却期内
--- 轮询直接跳过它。内存态为准，这里落库只为重启后不丢冷却窗口——加载时只取尚未
+-- 轮询直接跳过它。内存态为准，这里写入数据库只为重启后不丢冷却窗口——加载时只取尚未
 -- 到期的行(open_until > now)，已到期的自然回到"正常"，等下一次调用半开试探。
 CREATE TABLE IF NOT EXISTS llm_profile_health (
     profile_id  BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
@@ -570,6 +587,10 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
+-- 任务结束原因与跳板范围开关；补旧库。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS finish_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_pivot_scope BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pivot_cloud_metadata BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
@@ -763,13 +784,17 @@ CREATE TABLE IF NOT EXISTS task_scope (
 );
 -- 旧库升级：扩展任务范围，使其与企业范围的单文本框识别能力一致。
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'global';
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS origin_asset_id BIGINT REFERENCES assets(id) ON DELETE SET NULL;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword'));
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等）。
 DROP INDEX IF EXISTS uq_task_scope;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
-    task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''));
+DROP INDEX IF EXISTS uq_task_scope_v2;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v3 ON task_scope(
+    task_id, kind, COALESCE(domain,''), COALESCE(net::text,''),
+    COALESCE(company_id,0), COALESCE(value,''), network_zone);
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
@@ -1067,6 +1092,8 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- 规则适用的工具名单；空数组表示全部工具。补旧库。
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS tool_scope TEXT[] NOT NULL DEFAULT '{}';
 
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id              BIGSERIAL PRIMARY KEY,
@@ -1168,6 +1195,9 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS triage_evidence_version BIGINT NOT
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+-- 核验结论的结构化证据引用与脱敏原因；补旧库。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS triage_refs TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS triage_reason TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
@@ -1353,7 +1383,7 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     --   vulnclass_include/exclude 关键词数组(大小写不敏感子串)；include 空=全收
     --   on_status_change   bool，仅 realtime 模式有意义
     filter       JSONB NOT NULL DEFAULT '{}',
-    -- 每分钟投递上限；0=不限流。默认 20 对齐钉钉/企微官方硬限。
+    -- 每分钟投递上限；0=不限流。默认 20 与钉钉/企微官方硬限保持一致。
     -- 超限不丢消息，只把投递推迟到下一个 tick。
     rate_per_min INTEGER NOT NULL DEFAULT 20,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1363,7 +1393,7 @@ DROP TRIGGER IF EXISTS trg_notification_channels_upd ON notification_channels;
 CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_channels
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 事件事实。由 RecordFindingTx / 状态变更事务**同事务**写入，保证「漏洞落库」
+-- 事件事实。由 RecordFindingTx / 状态变更事务**同事务**写入，保证「漏洞写入数据库」
 -- 与「推送任务存在」原子一致——不存在提交成功但没入队、消息永久丢失的窗口。
 -- snapshot 刻意冗余：漏洞事后会被改名/改级别/改状态，推送内容应反映「事发当时」，
 -- 且 fan-out 与渲染不必回查 findings/tasks/assets 多张表。
@@ -1527,4 +1557,61 @@ CREATE INDEX IF NOT EXISTS idx_watchdog_requests_task_status
     ON watchdog_requests(task_id, status);
 DROP TRIGGER IF EXISTS trg_watchdog_requests_upd ON watchdog_requests;
 CREATE TRIGGER trg_watchdog_requests_upd BEFORE UPDATE ON watchdog_requests
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- O. 立足点与任务级凭据账本
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS task_footholds (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id       BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL CHECK (kind IN ('rce_shell','webshell','ssh','ssrf','db_exec','container')),
+    privilege      TEXT NOT NULL DEFAULT 'user'
+                   CHECK (privilege IN ('user','root','system','container','unknown')),
+    internal_nics  JSONB NOT NULL DEFAULT '[]',
+    pivot_name     TEXT NOT NULL DEFAULT '',
+    state          TEXT NOT NULL DEFAULT 'active'
+                   CHECK (state IN ('active','degraded','lost')),
+    health_note    TEXT NOT NULL DEFAULT '',
+    source_fact_id BIGINT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, asset_id, kind, pivot_name)
+);
+CREATE INDEX IF NOT EXISTS idx_footholds_task ON task_footholds(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_footholds_asset ON task_footholds(asset_id);
+DROP TRIGGER IF EXISTS trg_task_footholds_upd ON task_footholds;
+CREATE TRIGGER trg_task_footholds_upd BEFORE UPDATE ON task_footholds
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_credentials (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    role               TEXT NOT NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('password','token','cookie','ssh_key','hash')),
+    username           TEXT NOT NULL DEFAULT '',
+    secret_cipher      BYTEA NOT NULL,
+    secret_hint        TEXT NOT NULL DEFAULT '',
+    endpoint           TEXT NOT NULL DEFAULT '',
+    protocol           TEXT NOT NULL DEFAULT '',
+    source_asset_id    BIGINT REFERENCES assets(id) ON DELETE SET NULL,
+    source_fact_id     BIGINT,
+    source_activity_id BIGINT,
+    health             TEXT NOT NULL DEFAULT 'unknown'
+                       CHECK (health IN ('unknown','ok','failed','locked')),
+    fail_count         INTEGER NOT NULL DEFAULT 0,
+    cooldown_until     TIMESTAMPTZ,
+    last_verified_at   TIMESTAMPTZ,
+    secret_hash        TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, role, kind, endpoint, username)
+);
+ALTER TABLE task_credentials ADD COLUMN IF NOT EXISTS source_activity_id BIGINT;
+ALTER TABLE task_credentials ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_tc_task ON task_credentials(task_id, health);
+DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
+CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

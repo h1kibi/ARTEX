@@ -4,8 +4,89 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+	"sync"
 )
+
+var secretRedactor struct {
+	mu sync.RWMutex
+	fn func(string) string
+}
+
+// RegisterSecretRedactor installs the process-wide secret scrubber applied to
+// review arguments and background before they reach the judge. Passing nil
+// removes the hook.
+func RegisterSecretRedactor(fn func(string) string) {
+	secretRedactor.mu.Lock()
+	secretRedactor.fn = fn
+	secretRedactor.mu.Unlock()
+}
+
+var inlineCredentialPatterns = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)\S+`), "${1}***"},
+	{regexp.MustCompile(`(?i)((?:password|passwd|pwd)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;]+)`), "${1}***"},
+	{regexp.MustCompile(`(?i)(secret_cipher\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;]+)`), "${1}***"},
+	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;]+)`), "${1}***"},
+}
+
+func redactReviewText(text string) string {
+	if text == "" {
+		return text
+	}
+	secretRedactor.mu.RLock()
+	fn := secretRedactor.fn
+	secretRedactor.mu.RUnlock()
+	if fn != nil {
+		text = fn(text)
+	}
+	for _, pattern := range inlineCredentialPatterns {
+		text = pattern.re.ReplaceAllString(text, pattern.repl)
+	}
+	return text
+}
+
+// redactReviewArguments walks the JSON values so scrubbers cannot break the
+// payload into invalid JSON.
+func redactReviewArguments(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return raw
+	}
+	redacted := redactJSONValue(value)
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func redactJSONValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		return redactReviewText(v)
+	case []any:
+		for i := range v {
+			v[i] = redactJSONValue(v[i])
+		}
+		return v
+	case map[string]any:
+		for key, item := range v {
+			v[key] = redactJSONValue(item)
+		}
+		return v
+	default:
+		return value
+	}
+}
 
 const reviewTextLimit = 4000
 
@@ -161,12 +242,14 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 		return ReviewInput{}, fmt.Errorf("工具参数不是有效 JSON")
 	}
 	in := ReviewInput{Version: 5, Tool: tool, Arguments: append(json.RawMessage(nil), arguments...)}
+	in.Arguments = redactReviewArguments(in.Arguments)
 	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
 		in.WorkingDir = env.workingDir
 		background := env.background
 		if background.Source == BackgroundUserMessage && strings.TrimSpace(background.Text) != "" {
 			var cut bool
 			background.Text, cut = bounded(background.Text, reviewTextLimit)
+			background.Text = redactReviewText(background.Text)
 			background.Truncated = background.Truncated || cut
 			in.Background = &background
 		}

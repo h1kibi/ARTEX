@@ -95,6 +95,8 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_footholds WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -211,6 +213,17 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("restore task row: expected one row: %w", err)
 	}
 	taskRow := taskRows[0]
+	// json_populate_record turns an absent key into NULL, which a NOT NULL column
+	// rejects. Older archives predate these fields; use the column defaults.
+	for key, def := range map[string]any{
+		"finish_reason":        "",
+		"auto_pivot_scope":     true,
+		"pivot_cloud_metadata": false,
+	} {
+		if value, exists := taskRow[key]; !exists || value == nil {
+			taskRow[key] = def
+		}
+	}
 	categoryID, _ := jsonInt64(taskRow["category_id"])
 	if categoryID > 0 && !rowExists(tx, "task_categories", categoryID) {
 		taskRow["category_id"] = nil
@@ -243,6 +256,10 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err != nil {
 		return nil, err
 	}
+	remappedTables["findings"], err = normalizeArchivedFindingTriageFields(remappedTables["findings"])
+	if err != nil {
+		return nil, err
+	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
 	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
@@ -260,7 +277,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if warning, err := restoreTaskScopes(tx, remappedTables["task_scope"]); err != nil {
+	if warning, err := restoreTaskScopes(tx, remappedTables["task_scope"], assetMap); err != nil {
 		return nil, err
 	} else {
 		warnings = append(warnings, warning...)
@@ -270,7 +287,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "findings"} {
+	for _, table := range []string{"task_asset_links", "task_footholds", "task_credentials", "findings"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -325,6 +342,8 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,
  coverage_enabled=archived.coverage_enabled,pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
+ finish_reason=archived.finish_reason,auto_pivot_scope=archived.auto_pivot_scope,
+ pivot_cloud_metadata=archived.pivot_cloud_metadata,
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
@@ -332,6 +351,25 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
 FROM json_populate_record(NULL::tasks,$2::json) archived
 WHERE current.id=$1 AND archived.id=$1`, taskID, string(raw), remaining)
 	return err
+}
+
+// normalizeArchivedFindingTriageFields fills the triage result columns added by
+// ALTER after the first archive format. NULL would violate their NOT NULL
+// constraints; the empty values are truthful for a row archived before them.
+func normalizeArchivedFindingTriageFields(raw json.RawMessage) (json.RawMessage, error) {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if refs, ok := row["triage_refs"]; !ok || refs == nil {
+			row["triage_refs"] = []any{}
+		}
+		if reason, ok := row["triage_reason"]; !ok || reason == nil {
+			row["triage_reason"] = ""
+		}
+	}
+	return json.Marshal(rows)
 }
 
 func firstArchiveRow(raw json.RawMessage) json.RawMessage {
@@ -392,6 +430,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
+		"task_footholds": true, "task_credentials": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -440,11 +479,23 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 	}
 	mapping := make(map[int64]int64, len(rows))
 	warnings := []string{}
+	type viaLink struct {
+		assetID int64
+		viaOld  int64
+	}
+	viaLinks := make([]viaLink, 0)
 	for _, row := range rows {
 		oldID, ok := jsonInt64(row["id"])
 		if !ok || oldID <= 0 {
 			return nil, nil, errors.New("archived asset has invalid id")
 		}
+		// 旧归档没有 network_zone；json_populate_record 会把缺失字段写成 NULL，
+		// 绕过 NOT NULL 默认值。via_asset_id 先置空，全部资产映射完成后再回填。
+		if zone, _ := row["network_zone"].(string); strings.TrimSpace(zone) == "" {
+			row["network_zone"] = "global"
+		}
+		viaOld, _ := jsonInt64(row["via_asset_id"])
+		row["via_asset_id"] = nil
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
 			row["company_id"] = nil
 			row["company_source"] = "explicit"
@@ -454,6 +505,9 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			return nil, nil, err
 		} else if found {
 			mapping[oldID] = existing
+			if viaOld > 0 {
+				viaLinks = append(viaLinks, viaLink{assetID: existing, viaOld: viaOld})
+			}
 			if _, err := tx.Exec(`UPDATE assets SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END WHERE id=$2`, taskID, existing); err != nil {
 				return nil, nil, err
 			}
@@ -485,6 +539,18 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			}
 		}
 		mapping[oldID] = candidate
+		if viaOld > 0 {
+			viaLinks = append(viaLinks, viaLink{assetID: candidate, viaOld: viaOld})
+		}
+	}
+	for _, link := range viaLinks {
+		viaID, ok := mapping[link.viaOld]
+		if !ok || viaID == link.assetID {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE assets SET via_asset_id=$1 WHERE id=$2`, viaID, link.assetID); err != nil {
+			return nil, nil, err
+		}
 	}
 	return mapping, warnings, nil
 }
@@ -512,15 +578,19 @@ func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, err
 		value, _ := row[key].(string)
 		return value
 	}
+	zone := strings.TrimSpace(stringValue("network_zone"))
+	if zone == "" {
+		zone = "global"
+	}
 	var query string
 	var args []any
 	switch typeName {
 	case "root_domain":
-		query, args = `SELECT id FROM assets WHERE type='root_domain' AND domain=$1`, []any{stringValue("domain")}
+		query, args = `SELECT id FROM assets WHERE type='root_domain' AND domain=$1 AND network_zone=$2`, []any{stringValue("domain"), zone}
 	case "ip":
-		query, args = `SELECT id FROM assets WHERE type='ip' AND ip=$1`, []any{stringValue("ip")}
+		query, args = `SELECT id FROM assets WHERE type='ip' AND ip=$1 AND network_zone=$2`, []any{stringValue("ip"), zone}
 	case "subdomain":
-		query, args = `SELECT id FROM assets WHERE type='subdomain' AND domain=$1 AND COALESCE(record_type,'')=$2`, []any{stringValue("domain"), stringValue("record_type")}
+		query, args = `SELECT id FROM assets WHERE type='subdomain' AND domain=$1 AND COALESCE(record_type,'')=$2 AND network_zone=$3`, []any{stringValue("domain"), stringValue("record_type"), zone}
 	case "app":
 		if bundle := stringValue("bundle_id"); bundle != "" {
 			query, args = `SELECT id FROM assets WHERE type='app' AND bundle_id=$1`, []any{bundle}
@@ -529,13 +599,13 @@ func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, err
 		}
 	case "service":
 		if stringValue("service_type") == "http" {
-			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='http' AND url=$1`, []any{stringValue("url")}
+			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='http' AND url=$1 AND network_zone=$2`, []any{stringValue("url"), zone}
 		} else {
 			port, _ := jsonInt64(row["port"])
-			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='other' AND COALESCE(domain,'')=$1 AND COALESCE(ip,'')=$2 AND port=$3 AND service_name=$4`, []any{stringValue("domain"), stringValue("ip"), port, stringValue("service_name")}
+			query, args = `SELECT id FROM assets WHERE type='service' AND service_type='other' AND COALESCE(domain,'')=$1 AND COALESCE(ip,'')=$2 AND port=$3 AND service_name=$4 AND network_zone=$5`, []any{stringValue("domain"), stringValue("ip"), port, stringValue("service_name"), zone}
 		}
 	case "endpoint":
-		query, args = `SELECT id FROM assets WHERE type='endpoint' AND url=$1 AND method=$2`, []any{stringValue("url"), stringValue("method")}
+		query, args = `SELECT id FROM assets WHERE type='endpoint' AND url=$1 AND method=$2 AND network_zone=$3`, []any{stringValue("url"), stringValue("method"), zone}
 	default:
 		return 0, false, fmt.Errorf("unsupported archived asset type %q", typeName)
 	}
@@ -552,7 +622,7 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 	for name, raw := range tables {
 		out[name] = raw
 	}
-	for _, table := range []string{"exploration_anchors", "task_asset_links"} {
+	for _, table := range []string{"exploration_anchors", "task_asset_links", "task_footholds"} {
 		rows, err := decodeArchiveRows(tables[table])
 		if err != nil {
 			return nil, err
@@ -565,6 +635,18 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 			}
 		}
 		out[table], _ = json.Marshal(rows)
+	}
+	if rows, err := decodeArchiveRows(tables["task_credentials"]); err != nil {
+		return nil, err
+	} else {
+		for _, row := range rows {
+			if old, ok := jsonInt64(row["source_asset_id"]); ok {
+				if replacement, exists := mapping[old]; exists {
+					row["source_asset_id"] = replacement
+				}
+			}
+		}
+		out["task_credentials"], _ = json.Marshal(rows)
 	}
 	for _, table := range []string{"exploration_nodes", "findings"} {
 		rows, err := decodeArchiveRows(tables[table])
@@ -617,7 +699,7 @@ func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]stri
 	return warnings, nil
 }
 
-func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
+func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage, assetMap map[int64]int64) ([]string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
 		return nil, err
@@ -628,6 +710,15 @@ func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
 			warnings = append(warnings, fmt.Sprintf("企业 %d 已删除，关联范围已跳过", companyID))
 			continue
+		}
+		// 旧归档没有 network_zone 与 origin_asset_id；缺失键会被写成 NULL。
+		if zone, _ := row["network_zone"].(string); strings.TrimSpace(zone) == "" {
+			row["network_zone"] = "global"
+		}
+		originOld, _ := jsonInt64(row["origin_asset_id"])
+		row["origin_asset_id"] = nil
+		if originNew, ok := assetMap[originOld]; ok && originOld > 0 {
+			row["origin_asset_id"] = originNew
 		}
 		kept = append(kept, row)
 	}

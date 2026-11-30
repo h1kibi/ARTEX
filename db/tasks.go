@@ -50,6 +50,11 @@ type Task struct {
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
 	CoverageEnabled bool `json:"coverage_enabled"`
+	// FinishReason distinguishes "goals proven" from how the run actually ended.
+	FinishReason string `json:"finish_reason"`
+	// AutoPivotScope and PivotCloudMetadata gate pivot target selection.
+	AutoPivotScope     bool `json:"auto_pivot_scope"`
+	PivotCloudMetadata bool `json:"pivot_cloud_metadata"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -70,7 +75,7 @@ type TaskDeletePreparation struct {
 }
 
 // IsTerminal reports whether a task status is a terminal (finished) state.
-// 单一真源，替换散落各处的 done/failed 硬编码判定。
+// 单一真源，替换分散各处的 done/failed 硬编码判定。
 func IsTerminal(status string) bool {
 	return status == "done" || status == "failed" || status == "timeout"
 }
@@ -344,11 +349,13 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at,
+COALESCE(finish_reason,''), COALESCE(auto_pivot_scope,true), COALESCE(pivot_cloud_metadata,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt,
+		&t.FinishReason, &t.AutoPivotScope, &t.PivotCloudMetadata); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -410,6 +417,25 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned))
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+// UpdateTaskPivotSettings updates the task-level pivot scope flags.
+func (d *DB) UpdateTaskPivotSettings(id int64, autoPivotScope, pivotCloudMetadata *bool) (*Task, error) {
+	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
+	auto_pivot_scope = COALESCE($2::boolean, auto_pivot_scope),
+	pivot_cloud_metadata = COALESCE($3::boolean, pivot_cloud_metadata)
+WHERE id=$1 AND deleted_at IS NULL
+RETURNING `+taskCols, id, autoPivotScope, pivotCloudMetadata))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := d.hydrateTaskContext(task); err != nil {
 		return nil, err
 	}
 	return task, nil
@@ -491,11 +517,26 @@ UPDATE tasks
 // Returns won=false (no error) when another terminal status already stuck — the
 // caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
+	return d.SetTerminalStatusGuardedWithReason(id, status, "")
+}
+
+// SetStatusWithReason persists a lifecycle status and its finish reason. A
+// terminal status stamps completed_at once; leaving it clears the stamp.
+func (d *DB) SetStatusWithReason(id int64, status, reason string) error {
+	_, err := d.Exec(`UPDATE tasks SET status=$1, finish_reason=$2,
+	completed_at=CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+WHERE id=$3`, status, reason, id)
+	return err
+}
+
+// SetTerminalStatusGuardedWithReason is the guarded terminal write that also
+// records why the task ended.
+func (d *DB) SetTerminalStatusGuardedWithReason(id int64, status, reason string) (won bool, err error) {
 	res, err := d.Exec(`
 UPDATE tasks
-   SET status = $1,
+   SET status = $1, finish_reason = $3,
        completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
+ WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id, reason)
 	if err != nil {
 		return false, err
 	}
@@ -518,6 +559,27 @@ UPDATE tasks
            ELSE NULL END
  WHERE id = $1
  RETURNING deadline_at`, id, timeoutSeconds).Scan(&deadline)
+	return deadline, err
+}
+
+// ExtendTaskDeadline shifts a non-terminal task's deadline_at forward by
+// addSeconds when a host suspend event is observed.
+func (d *DB) ExtendTaskDeadline(id int64, addSeconds int64) (*time.Time, error) {
+	if id <= 0 || addSeconds <= 0 {
+		return nil, nil
+	}
+	var deadline *time.Time
+	err := d.QueryRow(`
+UPDATE tasks
+   SET deadline_at = deadline_at + make_interval(secs => $2)
+ WHERE id = $1
+   AND deleted_at IS NULL
+   AND deadline_at IS NOT NULL
+   AND status NOT IN ('done','failed','timeout')
+ RETURNING deadline_at`, id, float64(addSeconds)).Scan(&deadline)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	return deadline, err
 }
 

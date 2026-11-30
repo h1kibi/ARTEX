@@ -230,7 +230,7 @@ func (e *Engine) Pause(taskID string, cause error) {
 	e.cancelExec(taskID, cause)
 	if e.m != nil {
 		if t, ok := e.m.Task(taskID); ok && t != nil {
-			t.CleanupTaskManager()
+			t.SuspendRuntime(e.m.listeners)
 		}
 	}
 }
@@ -256,7 +256,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	// that rename fail on Windows.
 	if e.m != nil {
 		if t, ok := e.m.Task(taskID); ok && t != nil {
-			t.CleanupTaskManager()
+			t.ShutdownRuntime(e.m.listeners)
 		}
 	}
 	return true
@@ -349,7 +349,7 @@ func (e *Engine) StopTask(taskID string) {
 	}
 	if e.m != nil {
 		if t, ok := e.m.Task(taskID); ok && t != nil {
-			t.CleanupTaskManager()
+			t.ShutdownRuntime(e.m.listeners)
 		}
 	}
 	if e.monitor != nil {
@@ -418,6 +418,9 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
+	if !isTerminalStatus(t.lifecycleSnapshot().Status) {
+		t.AcquireWakeLock()
+	}
 	if e.monitor != nil {
 		e.monitor.ResumeTask(t.ID)
 	}
@@ -492,7 +495,7 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]steerMessage{},
 		now:          time.Now,
@@ -502,6 +505,10 @@ func NewEngine(m *Manager) *Engine {
 		peerLastArb:  map[int64]map[int64]time.Time{},
 		arbitrating:  map[string]bool{},
 		runtimes:     map[string]*taskRuntime{}}
+	if m != nil {
+		m.SetPivotDegradedHandler(e.handlePivotDegraded)
+	}
+	return e
 }
 
 // SetRunMonitor installs the per-intent run monitor. Called once at server
@@ -1120,6 +1127,9 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	e.setTaskWorkerCount(t.ID, workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
+	if snap := t.lifecycleSnapshot(); !snap.Paused && !isTerminalStatus(snap.Status) {
+		t.AcquireWakeLock()
+	}
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
@@ -1250,10 +1260,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
 				// pause/delete/超时收尾的状态转换。
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
+					log.Printf("[goalless] task %s 收尾保存 done 状态失败: %v", t.ID, err)
 				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+					totalGoals, _ := t.goalCounts()
+					summary := "直投意图已执行完毕，任务结束"
+					if totalGoals > 0 {
+						summary = "目标已全部达成，直投意图已执行完毕，任务结束"
+					}
+					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 				}
 			}
 			return // goalless 分支永不进入 planner.Plan
@@ -1278,6 +1292,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// coalesces a burst; empty for time/heartbeat wakes).
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		if e.m != nil {
+			ectx = agent.WithTaskRuntime(ectx, e.m.taskRuntimeFor(ectx, taskIDInt))
+		}
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
@@ -1285,14 +1302,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
-			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
+			finishReason := "completed"
+			if planner.ConsumeManualFinish(taskIDInt) {
+				finishReason = "manual_finish"
 			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
+			log.Printf("[planner] task %s 判定任务结束 (%s): %s", t.ID, finishReason, reason)
+			if err := e.m.SetTaskStatusWithReason(t.ID, "done", finishReason); err != nil {
+				log.Printf("[planner] task %s 标记完成保存失败: %v", t.ID, err)
+			}
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
@@ -1468,6 +1485,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	ri.TaskID, ri.ExplorationID, ri.IntentID = wTaskID, t.ExpID, intent.ID
 	ri.TaskProcesses = t.TaskManager()
 	workCtx = agent.WithRunInfo(workCtx, ri)
+	if e.m != nil {
+		workCtx = agent.WithTaskRuntime(workCtx, e.m.taskRuntimeFor(workCtx, wTaskID))
+	}
 	startActivityID, _ := t.Store.ActivityMaxID()
 	if e.monitor != nil {
 		e.monitor.Phase(runID, db.WorkerRunPhaseLLM, "")
@@ -1624,6 +1644,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
+	if isPausedByProxyCause(workCause) {
+		controlErr = pauseIntentByProxy(t.Store, intent.ID)
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 跳板断连暂停保存失败: %v", name, t.ID, intent.ID, controlErr)
+			return true
+		}
+		e.emitActivity(t, db.Activity{
+			NodeID: &intent.ID, Worker: "system", Kind: "text",
+			Summary: fmt.Sprintf("意图 #%d 因跳板通道断连已暂停，等待通道恢复后从检查点继续", intent.ID),
+			Detail:  workCause.Error(),
+		})
+		e.touch(t.ID)
+		return true
+	}
 	if action == "pause" {
 		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
 		if controlErr != nil {

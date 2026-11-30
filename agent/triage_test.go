@@ -599,3 +599,43 @@ func TestTriageStripsHTTPBodyLabelAcrossMultibyte(t *testing.T) {
 		t.Fatalf("真实输出未命中：anchor=%q anchors=%#v", anchor, anchors)
 	}
 }
+
+// 行末的 “-> submit ok” 不能掩盖箭头左侧反引号里的真实漏洞回显。
+func TestTriageKeepsArrowLeftEcho(t *testing.T) {
+	const uid = "uid=0(root) gid=0(root) groups=0(root)"
+	evidence := "执行 id 返回 `" + uid + "` -> submit ok"
+	anchors := ExtractEvidenceAnchors(evidence)
+	if !containsString(anchors, uid) {
+		t.Fatalf("箭头左侧回显未成为锚点：%#v", anchors)
+	}
+	matched, anchor := MatchEvidenceInOutputs("命令执行", "未授权通道可执行系统命令",
+		evidence, []string{"$ id\n" + uid})
+	if !matched || anchor != uid {
+		t.Fatalf("箭头左侧回显未命中：matched=%v anchor=%q", matched, anchor)
+	}
+}
+
+// 同一行用分号并列 401 对照组与 200 成功回显时，只跳过拒绝段，成功段仍可命中。
+func TestTriageSemicolonControlGroupKeepsSuccess(t *testing.T) {
+	const secret = "super_secret_admin_panel_token_7781"
+	evidence := `GET /admin -> 401 unauthorized; 200 body: "` + secret + `"`
+	matched, anchor := MatchEvidenceInOutputs("未授权访问", "后台管理面板可未授权访问",
+		evidence, []string{"HTTP 200 OK\n" + secret})
+	if !matched {
+		t.Fatalf("成功段未命中：anchor=%q anchors=%#v", anchor, ExtractEvidenceAnchors(evidence))
+	}
+}
+
+// 省略号压缩的证据必须按分段顺序在同一条真实输出中出现，不能跨输出拼凑。
+func TestTriageEllipsisRequiresOrderedSameOutput(t *testing.T) {
+	evidence := `配置接口返回 {"admin":"...","secret_hash":"pbkdf2$..."}`
+	output := `{"admin":"root","secret_hash":"pbkdf2$abc123def456","env":"prod"}`
+	matched, _ := MatchEvidenceInOutputs("信息泄露", "配置接口泄露了管理员账号与口令哈希", evidence, []string{output})
+	if !matched {
+		t.Fatalf("同一条输出中的有序分段未命中：anchors=%#v", ExtractEvidenceAnchors(evidence))
+	}
+	split := []string{`{"admin":"root"`, `"secret_hash":"pbkdf2$abc123def456"`}
+	if matched, anchor := MatchEvidenceInOutputs("信息泄露", "配置接口泄露了管理员账号与口令哈希", evidence, split); matched {
+		t.Fatalf("跨输出拼凑的分段被接受：%q", anchor)
+	}
+}

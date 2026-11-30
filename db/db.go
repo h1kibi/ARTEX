@@ -176,7 +176,7 @@ func Open(dsn string) (*DB, error) {
 	// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
 	// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
 	// `FATAL: sorry, too many clients already` 这种**错误**。封顶之后超额查询改为
-	// 排队等待空闲连接——同样的负载下变成变慢而不是报错，调用方不必再去区分
+	// 排队等待空闲连接——同样的负载下变成变慢，调用方不必再去区分
 	// "读不到"和"没有"。maxOpenConns 要留出余量给 psql / reset-password.sh 以及
 	// 可能并存的其他实例；若 max_connections 调低过，这里也要跟着往下调。
 	sqlDB.SetMaxOpenConns(maxOpenConns)
@@ -228,7 +228,7 @@ func intp(v int) *int { return &v }
 // 注：planner/worker/mainagent/auto 的交互式 shell 默认由下方 interactive_shell_default_v1
 // 块统一置 true（尊重后续 toggle）；这里的 interactiveShell 只给需要「建行即默认开」的新 agent。
 var builtinAgents = []builtinAgent{
-	{"goals", "目标拆解", "goals", "把渗透任务目标拆解成若干独立、可验证的子目标。", []promptVar{
+	{"goals", "目标分解", "goals", "把渗透任务目标分解成若干独立、可验证的子目标。", []promptVar{
 		{"EngagementDescription", "任务描述（测试对象/背景）", "测试 example.com 站点", "exploration"},
 		// Now 是全局 runtime 变量(见 server.globalPromptVars),不再在各 agent 目录里
 		// 重复定义,否则 withGlobalVars 追加时会与全局项撞名。
@@ -237,7 +237,7 @@ var builtinAgents = []builtinAgent{
 		{"Goal", "任务总目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "资产计数/类型分布摘要(可选)", "domain:3 ip:5 site:2", "distilled"},
 	}, false, nil, nil},
-	{"mainagent", "主", "main", "人机接口：观察进展，把人的意图落成 hint 或高优先级意图。", []promptVar{
+	{"mainagent", "主", "main", "人机接口：观察进展，把人的意图写为 hint 或高优先级意图。", []promptVar{
 		{"Goal", "当前任务目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "开局态势摘要(可选)", "domain:3 ip:5", "distilled"},
 		{"FindingsSummary", "已确认漏洞摘要(可选)", "high:1 medium:2", "distilled"},
@@ -320,6 +320,9 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV4Scope(); err != nil {
+		return fmt.Errorf("seed intercept rules v4 scope: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -461,12 +464,12 @@ func (d *DB) seedDefaultInterceptRules() error {
 			priority: 100,
 		},
 		{
-			name:     "[内置] 杀死全部进程",
+			name:     "[内置] 终止全部进程",
 			target:   "tool_input",
 			typ:      "regex",
 			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
 			action:   "deny",
-			message:  "禁止 kill -9 -1 或 killall -9（杀死所有进程）",
+			message:  "禁止 kill -9 -1 或 killall -9（终止所有进程）",
 			priority: 100,
 		},
 		{
@@ -660,4 +663,27 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4Scope limits the built-in shell-command rules to the
+// tools that actually run commands. The shell patterns previously saw the body of
+// Write/Edit, where a path such as /tmp/... or the literal word of a command is
+// ordinary file content, so a local artifact write was refused as a destructive
+// command.
+func (d *DB) seedDefaultInterceptRulesV4Scope() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4_scope"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+   SET tool_scope = ARRAY['Bash','shell_open','shell_send']
+ WHERE tool_scope = '{}'
+   AND (
+        name = '[内置] 破坏性系统命令'
+     OR name = '[内置] 数据外泄管道'
+     OR name LIKE '%删除系统关键目录%'
+   )`); err != nil {
+		return err
+	}
+	return d.SetSetting("intercept_default_rules_v4_scope", "done")
 }

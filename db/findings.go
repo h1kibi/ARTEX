@@ -33,8 +33,11 @@ type DBFinding struct {
 	Status    string
 	// TriageState is the Auto-Triager verdict (confirmed/verifying/rejected). It is
 	// separate from the human disposition in Status: prove_goal reads this one.
-	TriageState     string
-	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	TriageState string
+	// TriageRefs 是核验命中的结构化证据引用；TriageReason 是脱敏后的判定原因。
+	TriageRefs      []string `json:"triage_refs"`
+	TriageReason    string   `json:"triage_reason"`
+	Report          string   // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	CreatedAt       time.Time
 	TaskDescription string // populated via LEFT JOIN on tasks
 }
@@ -108,7 +111,8 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), COALESCE(f.triage_state, '')`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), COALESCE(f.triage_state, ''),
+	       COALESCE(array_to_json(f.triage_refs),'[]')::text, COALESCE(f.triage_reason, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -119,12 +123,14 @@ func scanFindings(rows interface {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, refsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		f.TriageRefs = []string{}
+		_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -527,13 +533,15 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, refsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		f.TriageRefs = []string{}
+		_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -651,14 +659,14 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 // it also selects `report` — that column is only needed on the detail page.
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
-	var aidsJSON string
+	var aidsJSON, refsJSON string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -666,6 +674,8 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	f.TriageRefs = []string{}
+	_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
 	return f, nil
 }
 
@@ -846,10 +856,25 @@ func (d *DB) SetFindingTriageState(id int64, state string) (int64, error) {
 //
 // Returns applied=false when the state moved underneath the verdict.
 func (d *DB) SetFindingTriageStateIfVersion(id int64, version int64, state string) (applied bool, err error) {
+	return d.SetFindingTriageResultIfVersion(id, version, state, nil, "")
+}
+
+// SetFindingTriageResultIfVersion applies a background verdict with its structured
+// evidence references and redacted reason. refs == nil preserves the stored
+// references; reason == "" preserves the stored reason.
+func (d *DB) SetFindingTriageResultIfVersion(id int64, version int64, state string, refs []string, reason string) (applied bool, err error) {
 	switch state {
 	case "confirmed", "verifying", "rejected":
 	default:
 		return false, fmt.Errorf("无效的分诊状态 %q（confirmed/verifying/rejected）", state)
+	}
+	var refsParam any
+	if refs != nil {
+		raw, merr := json.Marshal(refs)
+		if merr != nil {
+			return false, merr
+		}
+		refsParam = string(raw)
 	}
 	tx, err := d.Begin()
 	if err != nil {
@@ -861,9 +886,12 @@ func (d *DB) SetFindingTriageStateIfVersion(id int64, version int64, state strin
 	// later evidence change (proof traffic removed, new binding added) increments
 	// evidence_version, so the auto-confirmation stops being usable as goal proof —
 	// otherwise an old confirmed verdict would keep certifying evidence it never saw.
-	err = tx.QueryRow(`UPDATE findings SET triage_state=$1, triage_evidence_version=$3
+	err = tx.QueryRow(`UPDATE findings SET triage_state=$1, triage_evidence_version=$3,
+       triage_refs = CASE WHEN $4::jsonb IS NULL THEN triage_refs
+                          ELSE ARRAY(SELECT jsonb_array_elements_text($4::jsonb)) END,
+       triage_reason = CASE WHEN $5::text = '' THEN triage_reason ELSE $5::text END
 WHERE id=$2 AND evidence_version=$3 AND triage_state='verifying'
-RETURNING node_id`, state, id, version).Scan(&nodeID)
+RETURNING node_id`, state, id, version, refsParam, reason).Scan(&nodeID)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -875,9 +903,13 @@ RETURNING node_id`, state, id, version).Scan(&nodeID)
 		// detail page and prove_goal would read different states.
 		if _, err := tx.Exec(`UPDATE exploration_nodes
 SET payload = jsonb_set(
-      jsonb_set(payload, '{triage_state}', to_jsonb($1::text), true),
-      '{triage_evidence_version}', to_jsonb($3::bigint), true)
-WHERE id = $2`, state, *nodeID, version); err != nil {
+      jsonb_set(
+        jsonb_set(
+          jsonb_set(payload, '{triage_state}', to_jsonb($1::text), true),
+          '{triage_evidence_version}', to_jsonb($3::bigint), true),
+        '{triage_refs}', CASE WHEN $4::jsonb IS NULL THEN COALESCE(payload->'triage_refs','[]'::jsonb) ELSE $4::jsonb END, true),
+      '{triage_reason}', CASE WHEN $5::text = '' THEN COALESCE(payload->'triage_reason','""'::jsonb) ELSE to_jsonb($5::text) END, true)
+WHERE id = $2`, state, *nodeID, version, refsParam, reason); err != nil {
 			return false, err
 		}
 	}

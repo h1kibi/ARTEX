@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -18,6 +19,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/pivot"
+	"github.com/Autumn-27/artex/traffic"
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -39,9 +44,24 @@ type HTTPRequestConfig struct {
 	CookieDir string
 	// ArtifactDir receives full response bodies whose inline display is truncated.
 	ArtifactDir string
+	// WorkDir is the host workspace path checked against outbound query and body
+	// payloads for accidental host identity exfiltration.
+	WorkDir string
+	// OnExfil, when non-nil, is invoked when an outbound request carries the
+	// local host name or WorkDir path toward a non-self target.
+	OnExfil func(feature, targetURL string)
 	// OnResponse, when non-nil, is invoked after receiving a real HTTP service
 	// response so task-scoped callers can register newly discovered origins.
 	OnResponse func(finalURL *url.URL, statusCode int, headers http.Header, body []byte)
+	// Intranet wiring for pivot routing and raw request-target mode. nil keeps
+	// ordinary direct HTTP; raw_path refuses without a guard and recorder.
+	TaskID        int64
+	IntentID      int64
+	Pivots        *pivot.Manager
+	Egress        *egress.Guard
+	AuthLimiter   *egress.AuthLimiter
+	RawRecorder   RawTrafficRecorder
+	FootholdCIDRs []*net.IPNet
 }
 
 // HTTPConfigFor, when set by the host, supplies the runtime HTTP config for
@@ -49,10 +69,39 @@ type HTTPRequestConfig struct {
 // tools used by chat agents). nil = direct requests, no cookie persistence.
 var HTTPConfigFor func(context.Context) HTTPRequestConfig
 
+var localHostName = sync.OnceValues(os.Hostname)
+
+func notifyHostIdentityExfil(cfg HTTPRequestConfig, target *url.URL, queryOrPath string, body []byte) {
+	if target == nil {
+		return
+	}
+	hostName, _ := localHostName()
+	if hostName != "" && strings.EqualFold(target.Hostname(), hostName) {
+		return
+	}
+	var payload strings.Builder
+	payload.WriteString(queryOrPath)
+	if decoded, err := url.QueryUnescape(queryOrPath); err == nil && decoded != queryOrPath {
+		payload.WriteByte('\n')
+		payload.WriteString(decoded)
+	}
+	if len(body) > 0 {
+		payload.WriteByte('\n')
+		payload.Write(body)
+	}
+	if hit, feature := egress.CheckHostIdentityExfil(hostName, "", cfg.WorkDir, []byte(payload.String())); hit && cfg.OnExfil != nil {
+		cfg.OnExfil(feature, target.String())
+	}
+}
+
 const (
 	httpToolName        = "http_request"
 	maxHTTPResponseSize = 2 << 20 // 2 MiB
 	maxInlineBodyRunes  = 8000
+	// defaultHTTPUserAgent is a mainstream desktop browser string. A tool-specific
+	// agent is a fingerprint of its own and gets filtered by WAFs before the target
+	// behaviour is visible; callers can still override it through the headers map.
+	defaultHTTPUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 // NewHTTPRequestTool builds the http_request tool with a fixed configuration.
@@ -70,7 +119,7 @@ func NewHTTPRequestToolDynamic(resolve func(context.Context) HTTPRequestConfig) 
 func newHTTPRequestTool(resolve func(context.Context) HTTPRequestConfig) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        httpToolName,
-		Description: "发送一次 HTTP(S) 请求，返回状态码、最终 URL、Location、耗时、已保存的 Cookie 名、关键响应头和响应体。支持自定义方法、请求头、查询参数、原始请求体或 JSON 请求体；会话 Cookie 写入与 curl 共用的 Netscape cookies.txt，登录态可被后续调用和 Bash 复用。follow_redirects 默认关闭，保留 301/302/307、Location 与 Set-Cookie 现场；响应体超过 8000 字符时截断展示，完整内容写入产物目录。",
+		Description: "发送一次 HTTP(S) 请求，返回状态码、最终 URL、Location、耗时、已保存的 Cookie 名、关键响应头和响应体。支持自定义方法、请求头、查询参数、原始请求体或 JSON 请求体；会话 Cookie 写入与 curl 共用的 Netscape cookies.txt，登录态可被后续调用和 Bash 复用。follow_redirects 默认关闭，保留 301/302/307、Location 与 Set-Cookie 现场；http_version 可设为 1.1 禁用 HTTP/2 以复现网关协议解析差异；响应体超过 8000 字符时截断展示，完整内容写入产物目录。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -84,6 +133,9 @@ func newHTTPRequestTool(resolve func(context.Context) HTTPRequestConfig) actool.
 				"follow_redirects": map[string]any{"type": "boolean", "default": false, "description": "是否跟随最多 5 次重定向；关闭时直接返回重定向响应"},
 				"insecure_tls":     map[string]any{"type": "boolean", "default": false, "description": "是否跳过 TLS 证书校验"},
 				"timeout_sec":      map[string]any{"type": "integer", "default": 15, "description": "请求超时秒数，取值 1 到 60"},
+				"http_version":     map[string]any{"type": "string", "enum": []string{"auto", "1.1", "2"}, "default": "auto", "description": "协议版本：auto（默认，按目标协商）| 1.1（禁用 HTTP/2，便于复现网关协议解析差异）| 2（要求 HTTP/2 优先协商）"},
+				"pivot":            str("跳板名称（可选）：普通请求仍进入 :8788 完成录制，出口标记该跳板；raw_path 模式直接经该跳板拨号"),
+				"raw_path":         str("保留原始 request-target（如 /a/../b;x%2f//admin）；该模式绕过 :8788 与 URL 归一化，先过 EgressGuard 与认证风暴限流，再直写原始 HTTP/1.1 请求行并录制为 traffic:<id>"),
 			},
 			"required": []any{"url"},
 		},
@@ -106,6 +158,9 @@ type httpRequestInput struct {
 	FollowRedirects bool            `json:"follow_redirects"`
 	InsecureTLS     bool            `json:"insecure_tls"`
 	TimeoutSec      int             `json:"timeout_sec"`
+	HTTPVersion     string          `json:"http_version"`
+	Pivot           string          `json:"pivot"`
+	RawPath         string          `json:"raw_path"`
 }
 
 func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestConfig) (actool.Result, error) {
@@ -144,6 +199,26 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 	if timeout > 60 {
 		timeout = 60
 	}
+	httpVersion, err := normalizeHTTPVersion(in.HTTPVersion)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if strings.TrimSpace(in.RawPath) != "" {
+		return runRawHTTPRequest(ctx, cfg, in, u, method, headerMap, queryMap, bodyBytes, contentType)
+	}
+	notifyHostIdentityExfil(cfg, target, target.RawQuery, bodyBytes)
+	if p := strings.TrimSpace(in.Pivot); p != "" {
+		if cfg.Pivots == nil {
+			return actool.Errorf("http_request 选择了 pivot，但当前运行未配置跳板管理器"), nil
+		}
+		sess, ok := cfg.Pivots.Get(p)
+		if !ok || sess == nil {
+			return actool.Errorf(fmt.Sprintf("跳板 %q 不存在（先用 pivot_open 或 pivot_list 查看）", p)), nil
+		}
+		if cfg.Proxy != "" {
+			cfg.Proxy = traffic.ProxyURLWithPivot(cfg.Proxy, cfg.TaskID, cfg.IntentID, sess.Index)
+		}
+	}
 
 	session := sanitizeSession(in.Session)
 	cookiePath := ""
@@ -176,10 +251,10 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 		req.Header.Set("Content-Type", contentType)
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "artex-http_request/1.0")
+		req.Header.Set("User-Agent", defaultHTTPUserAgent)
 	}
 
-	client := newHTTPClient(cfg, in.InsecureTLS, in.FollowRedirects, jar)
+	client := newHTTPClient(cfg, in.InsecureTLS, in.FollowRedirects, jar, httpVersion)
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -397,15 +472,29 @@ func withHTTPProxyURL(ctx context.Context, raw string) context.Context {
 // intents never accumulate distinct *http.Transport instances, while Go's
 // connectMethodKey still isolates pooled connections per proxy userinfo.
 type httpTransportKey struct {
-	caCert   string
-	caMtime  int64
-	insecure bool
+	caCert     string
+	caMtime    int64
+	insecure   bool
+	forceHTTP1 bool
 }
 
 var httpTransportCache sync.Map
 
-func newHTTPClient(cfg HTTPRequestConfig, insecureTLS, followRedirects bool, jar *recordingCookieJar) *http.Client {
-	tr := httpTransportFor(cfg, insecureTLS)
+func normalizeHTTPVersion(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "1.1", "http/1.1", "http1.1":
+		return "1.1", nil
+	case "2", "h2", "http/2", "http2":
+		return "2", nil
+	default:
+		return "", fmt.Errorf("http_version 只接受 auto、1.1 或 2")
+	}
+}
+
+func newHTTPClient(cfg HTTPRequestConfig, insecureTLS, followRedirects bool, jar *recordingCookieJar, httpVersion string) *http.Client {
+	tr := httpTransportFor(cfg, insecureTLS, httpVersion == "1.1")
 	c := &http.Client{Transport: tr, Jar: jar}
 	if followRedirects {
 		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -422,8 +511,8 @@ func newHTTPClient(cfg HTTPRequestConfig, insecureTLS, followRedirects bool, jar
 	return c
 }
 
-func httpTransportFor(cfg HTTPRequestConfig, insecureTLS bool) *http.Transport {
-	key := httpTransportKey{caCert: cfg.CACert, insecure: insecureTLS}
+func httpTransportFor(cfg HTTPRequestConfig, insecureTLS, forceHTTP1 bool) *http.Transport {
+	key := httpTransportKey{caCert: cfg.CACert, insecure: insecureTLS, forceHTTP1: forceHTTP1}
 	if cfg.CACert != "" {
 		if fi, err := os.Stat(cfg.CACert); err == nil {
 			key.caMtime = fi.ModTime().UnixNano()
@@ -436,6 +525,12 @@ func httpTransportFor(cfg HTTPRequestConfig, insecureTLS bool) *http.Transport {
 	tr.MaxIdleConns = 64
 	tr.MaxIdleConnsPerHost = 8
 	tr.IdleConnTimeout = 60 * time.Second
+	if forceHTTP1 {
+		// A gateway that parses the upgraded request differently from HTTP/1.1 is
+		// only reproducible when the connection stays on HTTP/1.1.
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
 		if pu, ok := req.Context().Value(httpProxyCtxKey{}).(*url.URL); ok {
 			return pu, nil
@@ -806,4 +901,167 @@ func lockCookieFile(path string) func() {
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+// runRawHTTPRequest writes a raw HTTP/1.1 request line. It deliberately bypasses
+// :8788 and net/url rewriting so ../, ;params, %xx and // survive to the target.
+func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpRequestInput, u *url.URL, method string, headerMap, queryMap map[string]any, body []byte, contentType string) (actool.Result, error) {
+	if cfg.Egress == nil {
+		return actool.Errorf("raw_path 模式需要出站保护实例；当前运行未配置"), nil
+	}
+	target := buildRequestURL(u, queryMap)
+	host := target.Hostname()
+	port := target.Port()
+	if port == "" {
+		if strings.EqualFold(target.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil {
+		return actool.Errorf("目标端口无效：" + port), nil
+	}
+	path := in.RawPath
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if target.RawQuery != "" && !strings.Contains(path, "?") {
+		path += "?" + target.RawQuery
+	}
+	notifyHostIdentityExfil(cfg, target, path, body)
+	pivotName := strings.TrimSpace(in.Pivot)
+	decision := cfg.Egress.Check(egress.CheckRequest{
+		Mode:              map[bool]string{true: egress.ModePivot, false: egress.ModeDirect}[pivotName != ""],
+		TaskID:            cfg.TaskID,
+		Host:              host,
+		Port:              portNum,
+		RawURL:            target.String(),
+		AutoPivotScope:    pivotName != "",
+		FootholdCIDRs:     cfg.FootholdCIDRs,
+		AllowBoundedProbe: false,
+	})
+	if !decision.Allowed {
+		return actool.Errorf("原始请求被出站检查拒绝：" + decision.Reason), nil
+	}
+	if cfg.AuthLimiter != nil {
+		allowed, why := cfg.AuthLimiter.Check(cfg.TaskID, host, path)
+		if !allowed {
+			return actool.Errorf("认证风暴限流拒绝：" + why), nil
+		}
+	}
+	timeout := in.TimeoutSec
+	if timeout <= 0 {
+		timeout = 15
+	}
+	timeout = minInt(timeout, 60)
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	addr := net.JoinHostPort(host, port)
+	var conn net.Conn
+	if pivotName != "" {
+		if cfg.Pivots == nil {
+			return actool.Errorf("raw_path 选择了 pivot，但当前运行未配置跳板管理器"), nil
+		}
+		sess, ok := cfg.Pivots.Get(pivotName)
+		if !ok || sess == nil || sess.Driver() == nil {
+			return actool.Errorf(fmt.Sprintf("跳板 %q 不可用", pivotName)), nil
+		}
+		conn, err = sess.Driver().DialContext(runCtx, "tcp", addr)
+	} else {
+		d := net.Dialer{}
+		conn, err = d.DialContext(runCtx, "tcp", addr)
+	}
+	if err != nil {
+		return actool.Errorf("连接 " + addr + " 失败：" + err.Error()), nil
+	}
+	defer conn.Close()
+	if strings.EqualFold(target.Scheme, "https") {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: host, InsecureSkipVerify: in.InsecureTLS})
+		if err := tlsConn.HandshakeContext(runCtx); err != nil {
+			return actool.Errorf("TLS 握手失败：" + err.Error()), nil
+		}
+		conn = tlsConn
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeout) * time.Second))
+
+	var req strings.Builder
+	req.WriteString(method + " " + path + " HTTP/1.1\r\n")
+	req.WriteString("Host: " + target.Host + "\r\n")
+	keys := make([]string, 0, len(headerMap))
+	for k := range headerMap {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Connection") {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		req.WriteString(k + ": " + strings.TrimSpace(fmt.Sprint(headerMap[k])) + "\r\n")
+	}
+	if len(body) > 0 {
+		if contentType != "" && !hasHeaderValue(headerMap, "Content-Type") {
+			req.WriteString("Content-Type: " + contentType + "\r\n")
+		}
+		req.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n")
+	}
+	if !hasHeaderValue(headerMap, "User-Agent") {
+		req.WriteString("User-Agent: " + defaultHTTPUserAgent + "\r\n")
+	}
+	req.WriteString("Connection: close\r\n\r\n")
+	rawReq := append([]byte(req.String()), body...)
+	if _, err := conn.Write(rawReq); err != nil {
+		return actool.Errorf("写入原始请求失败：" + err.Error()), nil
+	}
+	rawResp, readErr := io.ReadAll(io.LimitReader(conn, maxHTTPResponseSize+1))
+	if readErr != nil && len(rawResp) == 0 {
+		return actool.Errorf("读取响应失败：" + readErr.Error()), nil
+	}
+	truncated := len(rawResp) > maxHTTPResponseSize
+	if truncated {
+		rawResp = rawResp[:maxHTTPResponseSize]
+	}
+	status := 0
+	if line, _, ok := strings.Cut(string(rawResp), "\n"); ok {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 {
+			status, _ = strconv.Atoi(fields[1])
+		}
+	}
+	trafficRef := ""
+	if cfg.RawRecorder != nil {
+		id, rerr := cfg.RawRecorder.RecordRawExchange(cfg.TaskID, cfg.IntentID, target.String(), rawReq, rawResp)
+		if rerr != nil {
+			return actool.Errorf("原始交互录制失败：" + rerr.Error()), nil
+		}
+		trafficRef = id
+	}
+	if cfg.AuthLimiter != nil && status > 0 {
+		cfg.AuthLimiter.Record(cfg.TaskID, host, path, status, int64(len(rawResp)))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "raw_path: %s\nstatus: %d\ntraffic: %s\nelapsed_ms: unknown\n", path, status, trafficRef)
+	if truncated {
+		fmt.Fprintf(&b, "truncated: true (limit %d bytes)\n", maxHTTPResponseSize)
+	}
+	b.WriteString("response:\n")
+	b.WriteString(string([]rune(string(rawResp))[:minInt(len([]rune(string(rawResp))), maxInlineBodyRunes)]))
+	return actool.Text(b.String()), nil
+}
+
+func hasHeaderValue(headers map[string]any, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

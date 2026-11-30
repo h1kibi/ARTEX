@@ -124,6 +124,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
+	tsx.applyTaskRuntime(ctx, taskID)
 	if m.guard != nil {
 		tsx.SetGuardAttributions(m.guard.Attributions)
 	}
